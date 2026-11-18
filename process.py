@@ -26,6 +26,59 @@ AGY_MARKER_BASE_URL = "agy://local"
 _TOKEN_FILENAMES = ("jetski-standalone-oauth-token", "antigravity-oauth-token")
 
 
+import json as _json
+
+_MEDIA_RULE_TOOLS = ("read_file", "view_file")
+
+
+def read_media_rules(isolated_gemini_dir: str | Path) -> frozenset[str]:
+    """Return the permission rules currently present in the isolated settings.json."""
+    settings_path = Path(isolated_gemini_dir) / "settings.json"
+    try:
+        settings = _json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(settings, dict):
+        return frozenset()
+    allow = (settings.get("permissions") or {}).get("allow", []) if isinstance(settings.get("permissions"), dict) else []
+    if not isinstance(allow, list):
+        return frozenset()
+    return frozenset(str(rule) for rule in allow)
+
+
+def write_media_read_permissions(
+    isolated_gemini_dir: str | Path, paths: set[str] | frozenset[str]
+) -> frozenset[str]:
+    """Merge ``read_file(<path>)`` / ``view_file(<path>)`` rules for *paths* atomically."""
+    settings_path = Path(isolated_gemini_dir) / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        settings = _json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    permissions = settings.get("permissions")
+    if not isinstance(permissions, dict):
+        permissions = {}
+    allow = permissions.get("allow")
+    if not isinstance(allow, list):
+        allow = []
+    existing = {str(rule) for rule in allow}
+    for path in sorted(paths):
+        for tool in _MEDIA_RULE_TOOLS:
+            rule = f"{tool}({path})"
+            if rule not in existing:
+                allow.append(rule)
+                existing.add(rule)
+    permissions["allow"] = allow
+    settings["permissions"] = permissions
+    tmp_path = settings_path.with_suffix(".json.tmp")
+    tmp_path.write_text(_json.dumps(settings, indent=1), encoding="utf-8")
+    os.replace(tmp_path, settings_path)
+    return read_media_rules(isolated_gemini_dir)
+
+
 def _is_existing_file(path: str | Path) -> bool:
     """True if path is a regular file, treating any OS error as absent.
 

@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import subprocess
+from dataclasses import fields
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -264,6 +265,34 @@ try:
 except ImportError:  # flat source tree under test
     from auth import antigravity_auth_handler
 
+class _LazyModelCapabilities(dict):
+    """Declare per-model native vision capability for Gemini and Claude families."""
+
+    def get(self, model: Any, default: Any = None) -> Any:
+        name = str(model or "").strip().lower()
+        if not name:
+            return default
+        if name.startswith("gemini"):
+            return {
+                "supports_vision": True,
+                "modalities": {"input": ["text", "image", "video"], "output": ["text"]},
+            }
+        if name.startswith("claude"):
+            return {
+                "supports_vision": True,
+                "modalities": {"input": ["text", "image"], "output": ["text"]},
+            }
+        return default
+
+
+_PROFILE_EXTRA_FIELDS: dict[str, Any] = {}
+try:
+    _PROFILE_FIELD_NAMES = {f.name for f in fields(ProviderProfile)}
+    if "model_capabilities" in _PROFILE_FIELD_NAMES:
+        _PROFILE_EXTRA_FIELDS["model_capabilities"] = _LazyModelCapabilities()
+except TypeError:
+    pass
+
 antigravity_profile = AntigravityOAuthProfile(
     name="antigravity-oauth",
     aliases=("agy-oauth", "google-antigravity"),
@@ -282,6 +311,7 @@ antigravity_profile = AntigravityOAuthProfile(
     supports_vision=True,
     classify_api_error=_classify_antigravity_error,
     auth_handler=antigravity_auth_handler,
+    **_PROFILE_EXTRA_FIELDS,
 )
 
 register_provider(antigravity_profile)

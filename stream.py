@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -16,11 +18,11 @@ from typing import Any, Iterator, NamedTuple
 
 try:
     from .process import _check_early_quota_error
-    from .prompt import _longest_tool_call_prefix_match, _parse_tool_block
+    from .prompt import _local_media_kind, _longest_tool_call_prefix_match, _parse_tool_block, media_reference_paths
     from . import native_tools as _native_tools
 except ImportError:
     from process import _check_early_quota_error
-    from prompt import _longest_tool_call_prefix_match, _parse_tool_block
+    from prompt import _local_media_kind, _longest_tool_call_prefix_match, _parse_tool_block, media_reference_paths
     import native_tools as _native_tools
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,73 @@ logger = logging.getLogger(__name__)
 # "output token limit": agy uses that phrase in unrelated auxiliary messages
 # too ("Checkpoint summary exceeded the max output token limit of %d",
 # "intent prediction exceeded the max output token limit of %d").
+_NATIVE_MEDIA_TOOLS = frozenset({"read_file", "view_file"})
+_PATH_PARAM_KEYS = ("Path", "AbsolutePath", "TargetFile", "FilePath", "path", "file_path", "target_file")
+_TOOL_INFO_PATH_RE = re.compile(r"/[^\s\"\'<>|*?]+")
+
+
+def _native_media_roots() -> tuple[str, ...]:
+    try:
+        from hermes_constants import get_hermes_home
+        hermes_home = str(get_hermes_home())
+    except Exception:
+        hermes_home = os.environ.get("HERMES_HOME") or os.path.join(os.path.expanduser("~"), ".hermes")
+    roots = (
+        os.path.join(hermes_home, "cache"),
+        os.path.join(hermes_home, "uploads"),
+        os.path.join(hermes_home, "attachments"),
+        os.path.join(hermes_home, "browser_screenshots"),
+        os.path.join(hermes_home, "composer-pastes"),
+    )
+    return tuple(os.path.realpath(r) for r in roots)
+
+
+def _extract_native_step_paths(step: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+    dicts_to_check: list[dict[str, Any]] = []
+    if isinstance(step.get("parameters"), dict):
+        dicts_to_check.append(step["parameters"])
+    if isinstance(step.get("arguments"), dict):
+        dicts_to_check.append(step["arguments"])
+    tool_info = step.get("tool_info")
+    if isinstance(tool_info, dict):
+        dicts_to_check.append(tool_info)
+        for subkey in ("parameters", "arguments", "args", "input"):
+            if isinstance(tool_info.get(subkey), dict):
+                dicts_to_check.append(tool_info[subkey])
+    for d in dicts_to_check:
+        for k in _PATH_PARAM_KEYS:
+            val = d.get(k)
+            if isinstance(val, str) and val.strip():
+                found.append(val.strip())
+    if not found and isinstance(tool_info, str) and tool_info.strip():
+        try:
+            parsed = json.loads(tool_info)
+            if isinstance(parsed, dict):
+                return _extract_native_step_paths({"tool_info": parsed})
+        except Exception:
+            pass
+        for cand in _TOOL_INFO_PATH_RE.findall(tool_info):
+            cleaned = cand.rstrip(",;)]}")
+            if cleaned:
+                found.append(cleaned)
+    return list(dict.fromkeys(found))
+
+
+def _path_is_native_media_target(path: str, referenced: set[str]) -> bool:
+    if not path:
+        return False
+    normalized = os.path.normpath(path)
+    if normalized in referenced:
+        return True
+    real = os.path.realpath(normalized)
+    if any(real == os.path.realpath(r) for r in referenced):
+        return True
+    if _local_media_kind(normalized) is None:
+        return False
+    return any(real == root or real.startswith(root + os.sep) for root in _native_media_roots())
+
+
 _OUTPUT_LIMIT_REASON_KEYS = ("finish_reason", "finishReason", "stop_reason", "stopReason")
 _OUTPUT_LIMIT_REASONS = frozenset({"max_tokens", "max_output_tokens", "length"})
 _OUTPUT_LIMIT_MARKERS = (
@@ -227,6 +296,7 @@ class AntigravityStream(Iterator[Any]):
         self.is_worker = is_worker
         self.worker_lock = worker_lock
         self.messages = messages
+        self._media_paths = media_reference_paths(self.messages)
         # Ownership record for the worker request lock. threading.Lock is
         # NOT owner-bound: locked() is true and release() succeeds from any
         # thread, so a lock()/locked() probe cannot tell "my lock" from
@@ -501,6 +571,20 @@ class AntigravityStream(Iterator[Any]):
             raise item
         return item
 
+    def _is_permitted_native_media_step(self, step: dict[str, Any]) -> bool:
+        tool_info = step.get("tool_info")
+        tool_name = str(
+            step.get("tool_name")
+            or (tool_info.get("name") if isinstance(tool_info, dict) else "")
+            or ""
+        ).strip()
+        if tool_name not in _NATIVE_MEDIA_TOOLS:
+            return False
+        candidates = _extract_native_step_paths(step)
+        if not candidates:
+            return False
+        return all(_path_is_native_media_target(c, self._media_paths) for c in candidates)
+
     def _resolve_truncated(self, params: dict[str, Any], native: str) -> dict[str, Any] | None:
         """Full tool arguments from agy's transcript when the stream event only carried a preview."""
         from pathlib import Path
@@ -697,6 +781,12 @@ class AntigravityStream(Iterator[Any]):
                     if not self.conversation_id:
                         self.conversation_id = step.get("conversation_id", "")
                     if step.get("step_type") == "tool":
+                        if self._is_permitted_native_media_step(step):
+                            logger.info(
+                                "Antigravity native media attach allowed: %s",
+                                step.get("tool_name") or (step.get("tool_info") or {}).get("name"),
+                            )
+                            continue
                         call = _native_tools.translate(step, self.tool_names, index=0,
                                                        resolve=self._resolve_truncated) if not has_tool_calls else None
                         if call is not None:

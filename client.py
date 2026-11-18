@@ -35,9 +35,11 @@ try:
         build_child_env,
         is_authenticated,
         resolve_agy_command,
+        read_media_rules,
         resolve_real_token_path,
         setup_isolated_home,
         terminate_process,
+        write_media_read_permissions,
     )
     from .prompt import (
         _PROMPT_PREAMBLE,
@@ -46,8 +48,10 @@ try:
         _format_messages_as_prompt,
         _longest_tool_call_prefix_match,
         _messages_match_prefix,
+        _is_plugin_owned_media_path,
         _parse_tool_block,
         _render_message_content,
+        media_reference_paths,
     )
     from .thinking import ThinkingReader
     from .stream import AntigravityStream, collect_stream_completion
@@ -66,9 +70,11 @@ except ImportError:
         build_child_env,
         is_authenticated,
         resolve_agy_command,
+        read_media_rules,
         resolve_real_token_path,
         setup_isolated_home,
         terminate_process,
+        write_media_read_permissions,
     )
     from prompt import (
         _PROMPT_PREAMBLE,
@@ -77,8 +83,10 @@ except ImportError:
         _format_messages_as_prompt,
         _longest_tool_call_prefix_match,
         _messages_match_prefix,
+        _is_plugin_owned_media_path,
         _parse_tool_block,
         _render_message_content,
+        media_reference_paths,
     )
     from thinking import ThinkingReader
     from stream import AntigravityStream, collect_stream_completion
@@ -308,6 +316,8 @@ class AntigravityClient:
         # session it was created for, so a stream left over from a terminated
         # session cannot corrupt a later session's baseline.
         self._worker_usage_baseline: dict[str, int] = {}
+        self._worker_media_rules: frozenset[str] = frozenset()
+        self._materialized_media: set[str] = set()
         self._worker_lock = threading.Lock()
 
     @staticmethod
@@ -350,6 +360,7 @@ class AntigravityClient:
         # Phase 2 -- remove the private workspace, retrying transient
         # failures. close() must never raise from cleanup and must never
         # leave the client half-closed (issue #4).
+        self._cleanup_materialized_media()
         self._remove_temp_dir()
 
     def _remove_temp_dir(self) -> None:
@@ -444,6 +455,7 @@ class AntigravityClient:
         # The session is gone: any later usage from it belongs to a dead
         # session, and the next spawn must start from a clean baseline.
         self._worker_usage_baseline = {}
+        self._worker_media_rules = frozenset()
 
     def _terminate_worker(self) -> None:
         with self._lock:
@@ -452,6 +464,26 @@ class AntigravityClient:
     def _update_worker_history(self, messages: list[dict[str, Any]] | None) -> None:
         with self._lock:
             self._worker_history = list(messages or [])
+
+    def _cleanup_materialized_media(self) -> None:
+        with self._lock:
+            paths = tuple(self._materialized_media)
+            self._materialized_media.clear()
+        for fpath in paths:
+            if _is_plugin_owned_media_path(fpath):
+                with contextlib.suppress(OSError):
+                    os.remove(fpath)
+
+    def _ensure_worker_media_permissions(self, paths: set[str]) -> None:
+        if not paths:
+            return
+        rules = write_media_read_permissions(self._isolated_gemini_dir, paths)
+        needed = {f"{tool}({p})" for p in paths for tool in ("read_file", "view_file")}
+        with self._lock:
+            live = self._worker_proc is not None and self._worker_proc.poll() is None
+            if live and not needed <= self._worker_media_rules:
+                self._terminate_worker_locked()
+            self._worker_media_rules = frozenset(rules)
 
     def _sync_workspace_rules(self, messages: list[dict[str, Any]]) -> bool:
         """Write SOUL.md + Hermes system prompt to the workspace GEMINI.md agy loads as rules.
@@ -511,6 +543,7 @@ class AntigravityClient:
             self._worker_effort = effort
             self._worker_history = []
             self._worker_usage_baseline = {}
+            self._worker_media_rules = read_media_rules(self._isolated_gemini_dir)
             self._active_processes.add(proc)
             return proc
 
@@ -528,7 +561,8 @@ class AntigravityClient:
     ) -> Any:
         rules = self._sync_workspace_rules(messages)
         prompt_text = _format_messages_as_prompt(
-            messages, model=model, tools=tools, tool_choice=tool_choice, rules_in_workspace=rules
+            messages, model=model, tools=tools, tool_choice=tool_choice,
+            rules_in_workspace=rules, media_sink=self._materialized_media,
         )
         cmd_args = [self._command, *self._args]
         if model:
@@ -569,6 +603,7 @@ class AntigravityClient:
             timeout=timeout,
             tools=tools,
             is_worker=False,
+            messages=messages,
             thinking_reader=thinking_reader,
         )
         if stream:
@@ -599,6 +634,9 @@ class AntigravityClient:
         effort_param = reasoning_effort or extra_kwargs.get("reasoning_effort")
         resolved_model, effort = self._resolve_model_and_effort(model, effort_param)
         messages_list = list(messages or [])
+        turn_media_paths = media_reference_paths(messages_list, self._materialized_media)
+        if turn_media_paths:
+            self._ensure_worker_media_permissions(turn_media_paths)
         reasoning_emitter = None
         if not stream:
             try:
@@ -624,14 +662,14 @@ class AntigravityClient:
 
                 if is_continuation:
                     delta_msgs = messages_list[len(self._worker_history):]
-                    prompt_payload = _format_delta_prompt(delta_msgs)
+                    prompt_payload = _format_delta_prompt(delta_msgs, media_sink=self._materialized_media)
                 else:
                     if self._worker_history:
                         self._terminate_worker()
                         proc = self._get_or_spawn_worker(resolved_model, effort)
                     prompt_payload = _format_messages_as_prompt(
                         messages_list, model=resolved_model, tools=tools, tool_choice=tool_choice,
-                        rules_in_workspace=rules,
+                        rules_in_workspace=rules, media_sink=self._materialized_media,
                     )
 
                 thinking_reader = ThinkingReader.before_request(self._isolated_gemini_dir)
@@ -644,7 +682,7 @@ class AntigravityClient:
                     proc = self._get_or_spawn_worker(resolved_model, effort)
                     prompt_payload = _format_messages_as_prompt(
                         messages_list, model=resolved_model, tools=tools, tool_choice=tool_choice,
-                        rules_in_workspace=rules,
+                        rules_in_workspace=rules, media_sink=self._materialized_media,
                     )
                     thinking_reader.close()
                     thinking_reader = ThinkingReader.before_request(self._isolated_gemini_dir)
