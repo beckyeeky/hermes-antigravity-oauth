@@ -267,6 +267,7 @@ class AntigravityStream(Iterator[Any]):
         messages: list[dict[str, Any]] | None = None,
         usage_baseline: dict[str, int] | None = None,
         thinking_reader: Any = None,
+        cancel_event: threading.Event | None = None,
     ):
         # Loud pairing, not a defaulted bool (review nit): a future site
         # passing worker_lock WITHOUT worker_lock_held would silently never
@@ -284,6 +285,7 @@ class AntigravityStream(Iterator[Any]):
                 "cleanup can release it."
             )
         self._thinking_reader = thinking_reader
+        self._cancel_event = cancel_event
         self._reader_stop = threading.Event()
         self._reader_thread = None
         self._thinking_next_poll = 0.0
@@ -328,11 +330,18 @@ class AntigravityStream(Iterator[Any]):
     def __iter__(self) -> "AntigravityStream":
         return self
 
+    def _check_cancelled(self) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise RuntimeError("Antigravity request context canceled.")
+
     def __next__(self) -> Any:
         if self._closed:
             raise StopIteration
         try:
-            return next(self._generator)
+            self._check_cancelled()
+            chunk = next(self._generator)
+            self._check_cancelled()
+            return chunk
         except StopIteration:
             self._closed = True
             # Exhaustion is end of life for the stream even when the worker
@@ -368,10 +377,11 @@ class AntigravityStream(Iterator[Any]):
         and is cleared on first release, so a finalizer racing its own
         owner's release (or running after it) is inert.
         """
-        if self._worker_lock_held:
-            self._worker_lock_held = False
-            with contextlib.suppress(Exception):
-                self.worker_lock.release()
+        with self.client._lock:
+            if self._worker_lock_held:
+                self._worker_lock_held = False
+                with contextlib.suppress(Exception):
+                    self.worker_lock.release()
 
     def _retire_executor(self) -> None:
         """Shut down the private async executor, if the async path created one.
@@ -487,6 +497,11 @@ class AntigravityStream(Iterator[Any]):
         """
         self.close()
 
+    def _owns_worker(self) -> bool:
+        # Called under the client lock; directly constructed streams may not
+        # participate in worker-lock ownership.
+        return (self.worker_lock is None or self._worker_lock_held) and self.proc is self.client._worker_proc
+
     def close(self) -> None:
         if self._closed:
             return
@@ -500,14 +515,17 @@ class AntigravityStream(Iterator[Any]):
             # worker serving a later turn. Killing it would take down a
             # healthy live request; a stream whose worker was replaced must
             # leave the current one alone (issue #10 follow-up).
-            if not self._finished and self.proc is self.client._worker_proc:
-                self._interrupted = True
-                self.client._terminate_worker()
-            self._release_worker_lock_once()
+            with self.client._lock:
+                if not self._finished and self._owns_worker():
+                    self._interrupted = True
+                    self.client._terminate_worker()
+                self._release_worker_lock_once()
         else:
             with self.client._lock:
-                self.client._active_processes.discard(self.proc)
-            self.client._terminate_process(self.proc)
+                # cancel() already terminated and detached this child.
+                if self._cancel_event is None or not self._cancel_event.is_set():
+                    self.client._active_processes.discard(self.proc)
+                    self.client._terminate_process(self.proc)
         # Retire the private async executor, if the async path created one.
         # Same discipline as the exhaustion path in __next__ (see
         # _retire_executor); a second call is a harmless no-op because an
@@ -712,6 +730,8 @@ class AntigravityStream(Iterator[Any]):
         if gemini_dir:
             def _watchdog_loop() -> None:
                 while not watchdog_stop.wait(timeout=0.3):
+                    if self._closed or (self._cancel_event is not None and self._cancel_event.is_set()):
+                        return
                     if time.monotonic() - start_time < 1.0:
                         continue
                     quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_time)
@@ -733,10 +753,12 @@ class AntigravityStream(Iterator[Any]):
 
         try:
             while time.monotonic() < deadline:
+                self._check_cancelled()
                 if self._early_error:
                     raise RuntimeError(f"Antigravity model error: {self._early_error}")
 
                 line = self._read_line(deadline)
+                self._check_cancelled()
                 if self._closed:
                     break
                 if self._thinking_reader is not None and time.monotonic() >= self._thinking_next_poll:
@@ -1200,18 +1222,18 @@ class AntigravityStream(Iterator[Any]):
             if watchdog_thread and watchdog_thread.is_alive():
                 watchdog_thread.join(timeout=0.2)
             if self.is_worker:
-                if output_truncated and not success and self.proc is self.client._worker_proc:
-                    # The truncated reply is not a usable exchange to resume
-                    # from, and close() leaves a _finished worker alive:
-                    # retire it explicitly so the next turn respawns with the
-                    # full history Hermes sends.
-                    self.client._terminate_worker()
-                if success and not self._interrupted:
-                    if self.proc is self.client._worker_proc:
-                        self.client._worker_conversation_id = self.conversation_id
-                    self.client._update_worker_history(self.messages)
-                    self._release_worker_lock_once()
-                else:
+                with self.client._lock:
+                    owns_worker = self._owns_worker()
+                    if output_truncated and not success and owns_worker:
+                        # The truncated reply cannot be resumed; close() alone
+                        # leaves a finished worker alive.
+                        self.client._terminate_worker()
+                    if success and not self._interrupted:
+                        if owns_worker:
+                            self.client._worker_conversation_id = self.conversation_id
+                            self.client._update_worker_history(self.messages)
+                        self._release_worker_lock_once()
+                if not success or self._interrupted:
                     self.close()
             else:
                 self.close()

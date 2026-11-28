@@ -319,6 +319,7 @@ class AntigravityClient:
         self._worker_media_rules: frozenset[str] = frozenset()
         self._materialized_media: set[str] = set()
         self._worker_lock = threading.Lock()
+        self._request_epoch = threading.Event()
 
     @staticmethod
     def _resolve_real_token_path() -> Path | None:
@@ -343,6 +344,27 @@ class AntigravityClient:
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+    def cancel(self) -> None:
+        """Abort outstanding requests from Hermes' interrupt thread without closing the client."""
+        with self._lock:
+            if self.is_closed:
+                return
+            self._request_epoch.set()
+            self._request_epoch = threading.Event()
+            # Don't release a lock held by a stream: retire the lock along
+            # with its worker so even an unconsumed stream cannot pin reuse.
+            self._worker_lock = threading.Lock()
+            self._terminate_worker_locked()
+            for proc in tuple(self._active_processes):
+                self._terminate_process(proc)
+            self._active_processes.clear()
+
+    def _check_request(self, epoch: threading.Event) -> None:
+        if epoch.is_set():
+            raise RuntimeError("Antigravity request context canceled.")
+        if self.is_closed:
+            raise RuntimeError("AntigravityClient is closed.")
 
     def close(self) -> None:
         # Phase 1 -- terminate every child process BEFORE the workspace is
@@ -558,8 +580,11 @@ class AntigravityClient:
         tool_choice: Any,
         stream: bool,
         reasoning_emitter=None,
+        epoch: threading.Event,
     ) -> Any:
-        rules = self._sync_workspace_rules(messages)
+        with self._lock:
+            self._check_request(epoch)
+            rules = self._sync_workspace_rules(messages)
         prompt_text = _format_messages_as_prompt(
             messages, model=model, tools=tools, tool_choice=tool_choice,
             rules_in_workspace=rules, media_sink=self._materialized_media,
@@ -570,45 +595,60 @@ class AntigravityClient:
         if effort:
             cmd_args.extend(["--effort", effort])
 
-        proc = subprocess.Popen(
-            cmd_args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            cwd=self._cwd,
-            env=self._child_env(),
-            **_own_process_group(),
-        )
-
-        thinking_reader = ThinkingReader.before_request(self._isolated_gemini_dir)
-        try:
-            if proc.stdin:
-                proc.stdin.write(prompt_text + "\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-        except OSError:
-            pass
-
         with self._lock:
+            self._check_request(epoch)
+            proc = subprocess.Popen(
+                cmd_args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=self._cwd,
+                env=self._child_env(),
+                **_own_process_group(),
+            )
+            # Register before any stdin operation: the pipe can block.
             self._active_processes.add(proc)
 
-        stream_iter = AntigravityStream(
-            proc=proc,
-            client=self,
-            model=model,
-            timeout=timeout,
-            tools=tools,
-            is_worker=False,
-            messages=messages,
-            thinking_reader=thinking_reader,
-        )
+        thinking_reader = None
+        try:
+            thinking_reader = ThinkingReader.before_request(self._isolated_gemini_dir)
+            try:
+                if proc.stdin:
+                    proc.stdin.write(prompt_text + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except OSError:
+                pass
+            self._check_request(epoch)
+            stream_iter = AntigravityStream(
+                proc=proc,
+                client=self,
+                model=model,
+                timeout=timeout,
+                tools=tools,
+                is_worker=False,
+                messages=messages,
+                thinking_reader=thinking_reader,
+                cancel_event=epoch,
+            )
+        except BaseException:
+            if thinking_reader is not None:
+                thinking_reader.close()
+            with self._lock:
+                if proc in self._active_processes:
+                    self._terminate_process(proc)
+                    self._active_processes.discard(proc)
+            raise
         if stream:
             return stream_iter
-        return collect_stream_completion(stream_iter, reasoning_emitter=reasoning_emitter)
+        try:
+            return collect_stream_completion(stream_iter, reasoning_emitter=reasoning_emitter)
+        finally:
+            stream_iter.close()
 
     def _create_chat_completion(
         self,
@@ -622,8 +662,9 @@ class AntigravityClient:
         reasoning_effort: str | None = None,
         **extra_kwargs: Any,
     ) -> Any:
-        if self.is_closed:
-            raise RuntimeError("AntigravityClient is closed.")
+        with self._lock:
+            epoch = self._request_epoch
+            self._check_request(epoch)
 
         if not is_authenticated():
             raise RuntimeError(
@@ -636,7 +677,9 @@ class AntigravityClient:
         messages_list = list(messages or [])
         turn_media_paths = media_reference_paths(messages_list, self._materialized_media)
         if turn_media_paths:
-            self._ensure_worker_media_permissions(turn_media_paths)
+            with self._lock:
+                self._check_request(epoch)
+                self._ensure_worker_media_permissions(turn_media_paths)
         reasoning_emitter = None
         if not stream:
             try:
@@ -652,21 +695,27 @@ class AntigravityClient:
             else _DEFAULT_TIMEOUT_SECONDS
         )
 
-        worker_acquired = self._worker_lock.acquire(blocking=False)
+        with self._lock:
+            self._check_request(epoch)
+            worker_lock = self._worker_lock
+            worker_acquired = worker_lock.acquire(blocking=False)
         if worker_acquired:
+            thinking_reader = None
             try:
-                rules = self._sync_workspace_rules(messages_list)
-                proc = self._get_or_spawn_worker(resolved_model, effort)
                 with self._lock:
-                    is_continuation = _messages_match_prefix(self._worker_history, messages_list)
+                    self._check_request(epoch)
+                    rules = self._sync_workspace_rules(messages_list)
+                    proc = self._get_or_spawn_worker(resolved_model, effort)
+                    history = self._worker_history
+                    is_continuation = _messages_match_prefix(history, messages_list)
+                    if history and not is_continuation:
+                        self._terminate_worker_locked()
+                        proc = self._get_or_spawn_worker(resolved_model, effort)
 
                 if is_continuation:
-                    delta_msgs = messages_list[len(self._worker_history):]
+                    delta_msgs = messages_list[len(history):]
                     prompt_payload = _format_delta_prompt(delta_msgs, media_sink=self._materialized_media)
                 else:
-                    if self._worker_history:
-                        self._terminate_worker()
-                        proc = self._get_or_spawn_worker(resolved_model, effort)
                     prompt_payload = _format_messages_as_prompt(
                         messages_list, model=resolved_model, tools=tools, tool_choice=tool_choice,
                         rules_in_workspace=rules, media_sink=self._materialized_media,
@@ -677,9 +726,13 @@ class AntigravityClient:
                 try:
                     proc.stdin.write(json.dumps(event_msg) + "\n")
                     proc.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    self._terminate_worker()
-                    proc = self._get_or_spawn_worker(resolved_model, effort)
+                except OSError:
+                    with self._lock:
+                        # Cancellation can itself cause BrokenPipe; never
+                        # respawn a worker for the invalidated request.
+                        self._check_request(epoch)
+                        self._terminate_worker_locked()
+                        proc = self._get_or_spawn_worker(resolved_model, effort)
                     prompt_payload = _format_messages_as_prompt(
                         messages_list, model=resolved_model, tools=tools, tool_choice=tool_choice,
                         rules_in_workspace=rules, media_sink=self._materialized_media,
@@ -691,6 +744,7 @@ class AntigravityClient:
                     proc.stdin.flush()
 
                 with self._lock:
+                    self._check_request(epoch)
                     worker_usage_baseline = self._worker_usage_baseline
                 stream_iter = AntigravityStream(
                     proc=proc,
@@ -699,32 +753,38 @@ class AntigravityClient:
                     timeout=effective_timeout,
                     tools=tools,
                     is_worker=True,
-                    worker_lock=self._worker_lock,
-                    worker_lock_held=worker_acquired,
+                    worker_lock=worker_lock,
+                    worker_lock_held=True,
                     messages=messages_list,
                     usage_baseline=worker_usage_baseline,
                     thinking_reader=thinking_reader,
+                    cancel_event=epoch,
                 )
-                if stream:
-                    return stream_iter
-                try:
-                    return collect_stream_completion(stream_iter, reasoning_emitter=reasoning_emitter)
-                finally:
-                    if self._worker_lock.locked():
-                        self._worker_lock.release()
-            except Exception:
-                self._terminate_worker()
-                if self._worker_lock.locked():
-                    self._worker_lock.release()
+            except BaseException:
+                if thinking_reader is not None:
+                    thinking_reader.close()
+                with self._lock:
+                    if not epoch.is_set() and not self.is_closed:
+                        self._terminate_worker_locked()
+                    worker_lock.release()
+                self._check_request(epoch)
                 raise
-        else:
-            return self._run_oneshot_completion(
-                model=resolved_model,
-                effort=effort,
-                messages=messages_list,
-                timeout=effective_timeout,
-                tools=tools,
-                tool_choice=tool_choice,
-                stream=stream,
-                reasoning_emitter=reasoning_emitter,
-            )
+            # The stream owns the lock from here, including non-streaming
+            # collection. The client must not release a subsequent turn's lock.
+            if stream:
+                return stream_iter
+            try:
+                return collect_stream_completion(stream_iter, reasoning_emitter=reasoning_emitter)
+            finally:
+                stream_iter.close()
+        return self._run_oneshot_completion(
+            model=resolved_model,
+            effort=effort,
+            messages=messages_list,
+            timeout=effective_timeout,
+            tools=tools,
+            tool_choice=tool_choice,
+            stream=stream,
+            reasoning_emitter=reasoning_emitter,
+            epoch=epoch,
+        )
