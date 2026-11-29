@@ -27,6 +27,11 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# How often the idle path tails the isolated agy log for a silent 429. agy
+# writes its retry lines to that log only; without this check the turn hangs
+# for the full client timeout.
+_QUOTA_CHECK_INTERVAL_SECONDS = 1.0
+
 # agy reports a reply cut off at the model's output cap as a result "error".
 # That is an output truncation, not a failed request: surfacing it as a
 # RuntimeError made Hermes read "token limit" as a context overflow and print
@@ -246,6 +251,29 @@ class _AwaitableCompletion(SimpleNamespace):
         # `iter([self])`: a Task receiving a non-Future yield crashes with
         # "Task got bad yield", so the yield must come from a real coroutine.
         return _ready(self).__await__()
+
+
+# Neon sometimes answers by writing a tool result block itself, in the
+# transcript format this plugin uses for real results, instead of a reply or a
+# <tool_call>. Hermes would deliver that block to the user as the answer, so a
+# reply that opens with it fails the request and Hermes retries on a fresh worker.
+_ECHOED_TOOL_RESULT_PREFIX = "Tool Result ("
+
+
+def _echo_verdict(text: str) -> bool | None:
+    """True if text opens with an echoed tool result, False if not, None while undecided."""
+    head = text.lstrip()
+    if head.startswith(_ECHOED_TOOL_RESULT_PREFIX):
+        return True
+    if _ECHOED_TOOL_RESULT_PREFIX.startswith(head):
+        return None
+    return False
+
+
+def _echo_error() -> RuntimeError:
+    return RuntimeError(
+        "Antigravity execution failed: the model echoed a tool result instead of answering"
+    )
 
 
 class AntigravityStream(Iterator[Any]):
@@ -693,6 +721,7 @@ class AntigravityStream(Iterator[Any]):
         has_tool_calls = False
         has_content = False
         in_tool_call = False
+        echo_checked = False
         error_msg = ""
         status = ""
         # Positive evidence about how the stream ended: did a `result`
@@ -706,6 +735,7 @@ class AntigravityStream(Iterator[Any]):
         start_time = time.monotonic()
 
         gemini_dir = getattr(self.client, "_isolated_gemini_dir", None)
+        next_quota_check = start_time + _QUOTA_CHECK_INTERVAL_SECONDS
         watchdog_stop = threading.Event()
         watchdog_thread: threading.Thread | None = None
 
@@ -749,6 +779,26 @@ class AntigravityStream(Iterator[Any]):
                 if line is None:
                     # Idle poll slice: no stdout yet, loop to service the
                     # thinking reader and early-error checks.
+                    #
+                    # The early-429 check runs HERE, inline, and not only in the
+                    # agy-quota-watchdog thread: that thread stops on the first
+                    # parsed event (``init``, emitted ~2s in, before any model
+                    # request), because its closure keeps an abandoned stream from
+                    # being GC-collectable. A silent 429 appears only in agy's own
+                    # log (never on stdout) several seconds later, so this is the
+                    # only place that sees it. Cost: one 16 KB tail read per
+                    # second, on the thread already blocked on stdout.
+                    if gemini_dir and time.monotonic() >= next_quota_check:
+                        next_quota_check = time.monotonic() + _QUOTA_CHECK_INTERVAL_SECONDS
+                        quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_time)
+                        if quota_err:
+                            self._early_error = quota_err
+                            logger.warning(
+                                "Antigravity process hit early quota limit: %s; terminating to prevent hang.",
+                                quota_err,
+                            )
+                            self.client._terminate_process(self.proc)
+                            raise RuntimeError(f"Antigravity model error: {quota_err}")
                     continue
                 if not line:
                     # `_read_line` returns an empty string exclusively on EOF of the
@@ -765,6 +815,12 @@ class AntigravityStream(Iterator[Any]):
                 except Exception:
                     continue
 
+                # Stopping here is deliberate and load-bearing: the watchdog's
+                # loop closure references this stream, so an abandoned stream is
+                # only cyclic-GC-collectable once the thread exits (see the
+                # ''agy-quota-watchdog'' invariant in tests/test_client_lifecycle.py).
+                # Detection of a silent 429 therefore happens inline in the idle
+                # path below, not in this thread.
                 watchdog_stop.set()
 
                 event_type = event.get("event")
@@ -832,6 +888,13 @@ class AntigravityStream(Iterator[Any]):
                             yield self._make_chunk(content=text_delta)
                         else:
                             text_buffer += text_delta
+                            if not echo_checked and not has_tool_calls and not in_tool_call:
+                                verdict = _echo_verdict(text_buffer)
+                                if verdict:
+                                    raise _echo_error()
+                                if verdict is None:
+                                    continue
+                                echo_checked = True
                             while text_buffer:
                                 if in_tool_call:
                                     end_idx = text_buffer.find("</tool_call>")
@@ -875,6 +938,7 @@ class AntigravityStream(Iterator[Any]):
                                             text_buffer = ""
 
                 elif event_type == "result":
+                    watchdog_stop.set()
                     res = event.get("result", {})
                     if not self.conversation_id:
                         self.conversation_id = res.get("conversation_id", "")
@@ -883,6 +947,17 @@ class AntigravityStream(Iterator[Any]):
                         usage_data = res["usage"]
                     if "error" in res:
                         error_msg = res["error"]
+                    # agy corta o turno no --print-timeout e devolve um result
+                    # com status SUCCESS e response vazio. Sem tradução isso
+                    # virava "empty result" — mensagem que não diz nada sobre o
+                    # timeout nem sobre 429/quota.
+                    if res.get("finished_reason") == "print_timeout" and not error_msg:
+                        error_msg = (
+                            "print timeout: agy encerrou o turno antes de concluir "
+                            "(sem resposta). Pode ser retry silencioso de 429/quota ou "
+                            "turno lento; veja o log do agy ou aumente "
+                            "ANTIGRAVITY_PRINT_TIMEOUT."
+                        )
                     if _result_reports_output_limit(res) or _is_output_limit_error(error_msg):
                         logger.warning("Antigravity reply hit the output token limit: %s", error_msg or res.get("status", ""))
                         output_truncated = True
@@ -927,6 +1002,8 @@ class AntigravityStream(Iterator[Any]):
             self._stop_optional_readers()
             self._join_stdout_reader()
             if text_buffer and not has_tool_calls:
+                if self.has_tools and not echo_checked and _echo_verdict(text_buffer):
+                    raise _echo_error()
                 if self.has_tools or "<tool_call>" in text_buffer:
                     parsed_calls, extra_text = _parse_tool_block(text_buffer)
                     if parsed_calls:
