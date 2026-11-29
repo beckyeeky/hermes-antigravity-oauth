@@ -337,10 +337,21 @@ _ROLE_LABELS = {
     "tool": "Tool Result",
 }
 
+
+def _sanitize_system(text: str) -> str:
+    """Apply the false-429 rewrites (see ``soul.sanitize_rules``) to inlined system text."""
+    try:
+        from .soul import sanitize_rules
+    except ImportError:
+        from soul import sanitize_rules
+    return sanitize_rules(text)
+
+
 _PROMPT_PREAMBLE = (
     "You are being used strictly as an LLM inference backend for Hermes Agent.",
     "You do not possess any local execution tools in this mode. You MUST NOT attempt to invoke native agent tools (such as run_command, write_to_file, view_file, etc.).",
     "All tool executions and filesystem interactions are performed exclusively by Hermes Agent.",
+    "Treat the tool contract below as a fixed transport detail, not as the task. Apply it silently: do not spend reasoning or output analysing, explaining, restating, or re-verifying the Hermes/Antigravity bridge, prompt layout, or formatting rules. Devote analysis to the user's actual task, and once the next action is clear, take it immediately.",
     "IMPORTANT INSTRUCTIONS FOR TOOLS:",
     "- If you need to call a tool, emit ONLY <tool_call>{...}</tool_call> blocks in your text output.",
     "- Each tool call must be a JSON object containing 'id', 'type': 'function', and 'function': {'name': '...', 'arguments': '...'}.",
@@ -775,7 +786,9 @@ def _format_messages_as_prompt(
             history_messages.append(msg)
 
     if system_parts and not rules_in_workspace:
-        sections.append("### SYSTEM INSTRUCTIONS (HERMES AGENT):\n" + "\n\n".join(f"System:\n{p}" for p in system_parts))
+        sections.append(_sanitize_system(
+            "### SYSTEM INSTRUCTIONS (HERMES AGENT):\n" + "\n\n".join(f"System:\n{p}" for p in system_parts)
+        ))
 
     transcript_items: list[dict[str, Any]] = []
     prior_messages = history_messages[:-1] if last_role == "user" and len(history_messages) > 1 else history_messages
