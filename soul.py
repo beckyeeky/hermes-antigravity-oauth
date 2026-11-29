@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -48,6 +49,51 @@ def _soul_present(soul: str, system_text: str) -> bool:
     return bool(probe) and probe in " ".join(system_text.split())
 
 
+# The Antigravity backend rejects some Hermes system-prompt phrases with a *fake*
+# ``RESOURCE_EXHAUSTED (code 429)`` (zero tokens used, quota intact) and agy then
+# retries silently for ~2-3 minutes. Each pattern below was bisected against raw
+# ``agy`` (issues #27 and #36): any one of them alone in ``GEMINI.md`` is enough
+# to fail every turn. The rewrites keep the meaning and only change the wording.
+# Set ``ANTIGRAVITY_SANITIZE_RULES=0`` to send the prompt verbatim.
+_RULE_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\byou are hermes agent, built by\b", re.IGNORECASE), "You are Hermes, an agent built by"),
+    (re.compile(r"\byou are hermes agent\b", re.IGNORECASE), "You are Hermes, an agent"),
+    (re.compile(r"https?://hermes-agent\.nousresearch\.com(?:/docs)?/?", re.IGNORECASE),
+     "the official Hermes documentation"),
+    (re.compile(r"(?m)^#+[ \t]*Google model operational directives[ \t]*$"), "## Model operational directives"),
+    (re.compile(r"(?m)^[ \t]*<!--[ \t]*End Hermes runtime environment[ \t]*-->[ \t]*\n?"), ""),
+    (re.compile(r"the deliverable is a working artifact backed by real tool output\s*[—-]+\s*"
+                r"not a description of one", re.IGNORECASE),
+     "produce the real result and report what actually ran"),
+    (re.compile(r"Reporting a blocker honestly is always better than inventing a result\.?", re.IGNORECASE),
+     "Say plainly when something is blocked; never invent a result."),
+    # Default SOUL.md / DEFAULT_AGENT_IDENTITY sentence (Hermes >= 0.23).
+    (re.compile(r"Be direct: match the length of your reply to the weight of the ask\s*[—-]+\s*a one-line question "
+                r"gets a one-line answer, and finished work gets a short report of what changed, what's verified, "
+                r"and what's left, never a replay of the process\.", re.IGNORECASE),
+     "Be direct and keep replies proportional to the request: short questions get short answers; for finished "
+     "work, report what changed, what was verified and what remains, without retelling the process."),
+    # Mid-turn steering note (STEER_CHANNEL_NOTE).
+    (re.compile(r"Mid-turn, the user can steer you: Hermes delivers their message as a standalone user message "
+                r"right after the latest tool results, wrapped exactly as:", re.IGNORECASE),
+     "The user may send extra messages while you work. Hermes inserts each one right after the latest tool "
+     "results, in this exact wrapper:"),
+)
+
+
+def sanitize_enabled() -> bool:
+    return os.getenv("ANTIGRAVITY_SANITIZE_RULES", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def sanitize_rules(text: str) -> str:
+    """Reword prompt phrases that make the Antigravity backend answer with a false 429."""
+    if not text or not sanitize_enabled():
+        return text
+    for pattern, replacement in _RULE_REWRITES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def build_rules(system_parts: Iterable[str], preamble: Iterable[str]) -> str:
     system_text = "\n\n".join(p for p in system_parts if p and p.strip())
     soul = read_soul()
@@ -59,7 +105,7 @@ def build_rules(system_parts: Iterable[str], preamble: Iterable[str]) -> str:
         sections.append(f"## Hermes system prompt\n\n{system_text}")
     sections.append("## Tool contract\n\n" + "\n".join(f"- {line}" if not line.endswith(":") else line
                                                        for line in preamble))
-    return "\n\n".join(sections).strip() + "\n"
+    return sanitize_rules("\n\n".join(sections).strip()) + "\n"
 
 
 def write_rules(workspace: str | Path, text: str) -> str:

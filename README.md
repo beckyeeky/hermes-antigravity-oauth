@@ -89,6 +89,7 @@ The unscoped `npx hermes-antigravity-oauth` remains the recommended route and ne
 |---|---|---|
 | `ANTIGRAVITY_COMMAND` | `agy` | Path to the agy binary |
 | `ANTIGRAVITY_WORKSPACE_RULES` | `1` | `0` sends SOUL and system instructions inline instead of `GEMINI.md` |
+| `ANTIGRAVITY_SANITIZE_RULES` | `1` | `0` sends the Hermes prompt verbatim; by default phrases that make the backend return a false `RESOURCE_EXHAUSTED (429)` are reworded (#27, #36) |
 | `ANTIGRAVITY_CONTEXT_LENGTH` | unset | Override Hermes' context metadata ([details](docs/internals.md#context-metadata-and-serving-limits)) |
 
 ## Contribute and release
