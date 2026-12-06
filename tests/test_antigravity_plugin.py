@@ -37,7 +37,7 @@ from client import (
     is_authenticated,
     resolve_agy_command,
 )
-from process import _check_early_quota_error
+from process import AntigravityRateLimitError, QuotaLog
 from stream import _is_output_limit_error, _result_reports_output_limit
 
 # Load the plugin's package entry as a real package (not a plain module) so its
@@ -1835,7 +1835,9 @@ class AntigravityPluginTests(unittest.TestCase):
             )
             first_chunk = next(stream)
             self.assertEqual(first_chunk.choices[0].delta.content, "ok")
-            stream._early_error = "synthetic early quota error after result"
+            stream._early_error = AntigravityRateLimitError(
+                "Antigravity model error: synthetic early quota error after result"
+            )
             with self.assertRaises(RuntimeError) as ctx:
                 for _ in stream:
                     pass
@@ -1956,7 +1958,7 @@ class AntigravityPluginTests(unittest.TestCase):
                     mock_copy.assert_called_once()
                     client.close()
 
-    def test_check_early_quota_error_parsing(self):
+    def test_quota_log_reads_only_bytes_appended_this_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             log_dir = tmp_path / "log"
@@ -1968,18 +1970,68 @@ class AntigravityPluginTests(unittest.TestCase):
                 "Please upgrade your subscription to increase your limits. Resets in 1h49m22s.), retrying in 4s\n"
             )
             log_file.write_text(sample_line, encoding="utf-8")
+            quota = QuotaLog(tmp_path)
+            self.assertIsNone(quota.error())
+            with log_file.open("a", encoding="utf-8") as log:
+                log.write("A new turn started without a quota error.\n")
+            self.assertIsNone(quota.error())
+            with log_file.open("a", encoding="utf-8") as log:
+                log.write(sample_line)
 
-            # Verify extraction
-            err = _check_early_quota_error(tmp_path)
+            err = quota.error()
             self.assertIsNotNone(err)
+            err = str(err)
             self.assertIn("RESOURCE_EXHAUSTED (code 429)", err)
             self.assertIn("Individual quota reached", err)
             self.assertIn("Resets in 1h49m22s.", err)
             self.assertNotIn("retrying in", err)
 
-            # Check min_mtime filter: future timestamp ignores old log
-            err_future = _check_early_quota_error(tmp_path, min_mtime=time.time() + 100)
-            self.assertIsNone(err_future)
+    def test_empty_success_uses_only_current_turn_quota_log(self):
+        from agent.error_classifier import classify_api_error
+
+        for is_worker in (True, False):
+            with self.subTest(is_worker=is_worker), tempfile.TemporaryDirectory() as tmp:
+                with AntigravityClient(cwd=tmp, command="agy") as client:
+                    if not is_worker:
+                        self.assertTrue(client._worker_lock.acquire(blocking=False))
+                    worker_log = client._isolated_gemini_dir / "log" / "cli-test.log"
+                    worker_log.parent.mkdir()
+                    quota_line = "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 2h.\n"
+                    worker_log.write_text(quota_line, encoding="utf-8")
+                    events = [json.dumps({"event": "result", "result": {"status": "SUCCESS"}})]
+
+                    for current_quota in (False, True):
+                        proc = self._scripted_proc(events, alive=is_worker)
+
+                        def respond(*_):
+                            if not is_worker:
+                                home = Path(spawn.call_args.kwargs["env"]["HOME"])
+                                self.assertNotEqual(home, client._isolated_home)
+                                log_path = home / ".gemini" / "antigravity-cli" / "log" / "cli-test.log"
+                                log_path.parent.mkdir(exist_ok=True)
+                            else:
+                                log_path = worker_log
+                            if current_quota:
+                                with log_path.open("a", encoding="utf-8") as log:
+                                    log.write(quota_line)
+
+                        proc.stdin.write.side_effect = respond
+                        expected = AntigravityRateLimitError if current_quota else RuntimeError
+                        with patch("subprocess.Popen", return_value=proc) as spawn:
+                            with self.assertRaises(expected) as ctx:
+                                client.chat.completions.create(
+                                    messages=[{"role": "user", "content": "hello"}],
+                                    timeout=5.0,
+                                )
+                        if current_quota:
+                            verdict = classify_api_error(ctx.exception, provider="antigravity-oauth")
+                            self.assertEqual(verdict.reason.value, "rate_limit")
+                            self.assertIn("Resets in 2h", str(ctx.exception))
+                        else:
+                            self.assertNotIsInstance(ctx.exception, AntigravityRateLimitError)
+                            self.assertIn("empty result", str(ctx.exception))
+                        if not is_worker:
+                            self.assertFalse(Path(spawn.call_args.kwargs["env"]["HOME"]).exists())
 
     def test_early_quota_watchdog_abort(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1992,6 +2044,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 "(RESOURCE_EXHAUSTED (code 429): Individual quota reached. "
                 "Please upgrade your subscription to increase your limits. Resets in 1h49m22s.), retrying in 4s\n"
             )
+            quota = QuotaLog(tmp_path)
             log_file.write_text(sample_line, encoding="utf-8")
 
             mock_client = MagicMock()
@@ -2015,6 +2068,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 client=mock_client,
                 model="gemini-3.8-flash",
                 timeout=5.0,
+                quota_log=quota,
             )
 
             with self.assertRaises(RuntimeError) as ctx:

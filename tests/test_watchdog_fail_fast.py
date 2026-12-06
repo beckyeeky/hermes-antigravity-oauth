@@ -35,7 +35,7 @@ plugin_dir = Path(__file__).resolve().parent.parent
 if str(plugin_dir) not in sys.path:
     sys.path.insert(0, str(plugin_dir))
 
-import stream as stream_module
+from process import AntigravityRateLimitError
 from stream import AntigravityStream
 
 # The literal text agy writes to its isolated log when the backend 429s.
@@ -114,21 +114,16 @@ class SilentQuotaFailFastTests(unittest.TestCase):
     """A silent 429 must surface as a quota error, not as a bare timeout."""
 
     def setUp(self):
-        self._original = stream_module._check_early_quota_error
         self.calls = 0
 
-    def tearDown(self):
-        stream_module._check_early_quota_error = self._original
-
-    def _fake_check(self, gemini_dir, min_mtime=None):
+    def error(self, *, explicit_only=True):
         self.calls += 1
-        return QUOTA_LINE if self.calls >= 3 else None
+        return AntigravityRateLimitError(QUOTA_LINE) if self.calls >= 2 else None
 
     def test_silent_429_surfaces_as_quota_error_after_init(self):
-        stream_module._check_early_quota_error = self._fake_check
         proc = _FakeProc([_init_line()], block_seconds=3.0)
         stream = AntigravityStream(
-            proc=proc, client=_FakeClient(), model="gemini-test", timeout=15, is_worker=False
+            proc=proc, client=_FakeClient(), model="gemini-test", timeout=15, is_worker=False, quota_log=self
         )
 
         started = time.monotonic()

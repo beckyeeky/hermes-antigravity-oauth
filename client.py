@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import shutil
 import stat
@@ -22,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any
 
 try:
+    from . import live_reasoning as _live_reasoning
     from .models import (
         _FALLBACK_MODELS,
         _MODEL_ALIASES,
@@ -30,6 +32,7 @@ try:
     )
     from .process import (
         AGY_MARKER_BASE_URL,
+        QuotaLog,
         _kill_process_tree,
         _own_process_group,
         build_child_env,
@@ -57,6 +60,7 @@ try:
     from .stream import AntigravityStream, collect_stream_completion
     from . import soul as _soul
 except ImportError:
+    import live_reasoning as _live_reasoning
     from models import (
         _FALLBACK_MODELS,
         _MODEL_ALIASES,
@@ -65,6 +69,7 @@ except ImportError:
     )
     from process import (
         AGY_MARKER_BASE_URL,
+        QuotaLog,
         _kill_process_tree,
         _own_process_group,
         build_child_env,
@@ -105,6 +110,14 @@ _DEFAULT_TIMEOUT_SECONDS = 300.0
 # Ajuste com ANTIGRAVITY_PRINT_TIMEOUT (valor em segundos, "0"/"off" desliga).
 _PRINT_TIMEOUT_ENV = "ANTIGRAVITY_PRINT_TIMEOUT"
 _PRINT_TIMEOUT_DEFAULT_SECONDS = 240
+
+
+def _stream_timeout_seconds(timeout: Any) -> float:
+    """Use the host's read budget for a turn, with write as a fallback."""
+    for value in (timeout, getattr(timeout, "read", None), getattr(timeout, "write", None)):
+        if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+            return float(value)
+    return _DEFAULT_TIMEOUT_SECONDS
 
 
 def print_timeout_arg() -> list[str]:
@@ -299,6 +312,7 @@ class AntigravityClient:
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
         self.is_closed = False
         self._active_processes: set[subprocess.Popen] = set()
+        self._oneshot_homes: dict[subprocess.Popen, tempfile.TemporaryDirectory] = {}
         # RLock (NOT a plain Lock) deliberately -- issue #10.
         #
         # A suspended AntigravityStream._stream_generator forms a
@@ -357,8 +371,14 @@ class AntigravityClient:
     ) -> tuple[str, str | None]:
         return resolve_model_and_effort(model, reasoning_effort)
 
-    def _child_env(self) -> dict[str, str]:
-        return build_child_env(self._isolated_home)
+    def _child_env(self, home: Path | None = None) -> dict[str, str]:
+        return build_child_env(home if home is not None else self._isolated_home)
+
+    def _cleanup_oneshot_home(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            workspace = self._oneshot_homes.pop(proc, None)
+        if workspace is not None:
+            self._cleanup_temp_dir_with_retries(workspace)
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen) -> None:
@@ -383,6 +403,7 @@ class AntigravityClient:
             self._terminate_worker_locked()
             for proc in tuple(self._active_processes):
                 self._terminate_process(proc)
+                self._cleanup_oneshot_home(proc)
             self._active_processes.clear()
 
     def _check_request(self, epoch: threading.Event) -> None:
@@ -404,6 +425,7 @@ class AntigravityClient:
             self._active_processes.clear()
         for proc in procs:
             self._terminate_process(proc)
+            self._cleanup_oneshot_home(proc)
         # Phase 2 -- remove the private workspace, retrying transient
         # failures. close() must never raise from cleanup and must never
         # leave the client half-closed (issue #4).
@@ -620,27 +642,36 @@ class AntigravityClient:
         if effort:
             cmd_args.extend(["--effort", effort])
 
-        with self._lock:
-            self._check_request(epoch)
-            proc = subprocess.Popen(
-                cmd_args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                cwd=self._cwd,
-                env=self._child_env(),
-                **_own_process_group(),
-            )
-            # Register before any stdin operation: the pipe can block.
-            self._active_processes.add(proc)
-
+        # A concurrent one-shot needs its own logs and thinking transcript.
+        workspace = tempfile.TemporaryDirectory(prefix="hermes_agy_oneshot_")
+        proc = None
         thinking_reader = None
         try:
-            thinking_reader = ThinkingReader.before_request(self._isolated_gemini_dir)
+            home, gemini_dir = setup_isolated_home(workspace.name)
+            media_paths = media_reference_paths(messages, self._materialized_media)
+            if media_paths:
+                write_media_read_permissions(gemini_dir, media_paths)
+            quota_log = QuotaLog(gemini_dir)
+            with self._lock:
+                self._check_request(epoch)
+                proc = subprocess.Popen(
+                    cmd_args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    cwd=self._cwd,
+                    env=self._child_env(home),
+                    **_own_process_group(),
+                )
+                # Register before any stdin operation: the pipe can block.
+                self._active_processes.add(proc)
+                self._oneshot_homes[proc] = workspace
+
+            thinking_reader = ThinkingReader.before_request(gemini_dir)
             try:
                 if proc.stdin:
                     proc.stdin.write(prompt_text + "\n")
@@ -659,14 +690,19 @@ class AntigravityClient:
                 messages=messages,
                 thinking_reader=thinking_reader,
                 cancel_event=epoch,
+                quota_log=quota_log,
+                oneshot_cleanup=self._cleanup_oneshot_home,
+                gemini_dir=gemini_dir,
             )
         except BaseException:
             if thinking_reader is not None:
                 thinking_reader.close()
             with self._lock:
-                if proc in self._active_processes:
+                if proc is not None and proc in self._active_processes:
                     self._terminate_process(proc)
                     self._active_processes.discard(proc)
+                    self._oneshot_homes.pop(proc, None)
+            self._cleanup_temp_dir_with_retries(workspace)
             raise
         if stream:
             return stream_iter
@@ -680,7 +716,7 @@ class AntigravityClient:
         *,
         model: str | None = None,
         messages: list[dict[str, Any]] | None = None,
-        timeout: float | None = None,
+        timeout: Any = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         stream: bool = False,
@@ -707,18 +743,10 @@ class AntigravityClient:
                 self._ensure_worker_media_permissions(turn_media_paths)
         reasoning_emitter = None
         if not stream:
-            try:
-                from .live_reasoning import collector_emitter
-            except ImportError:
-                from live_reasoning import collector_emitter
-            reasoning_emitter = collector_emitter(
+            reasoning_emitter = _live_reasoning.collector_emitter(
                 extra_kwargs.get("_agy_session_id"), extra_kwargs.get("_agy_request_token"), client=self
             )
-        effective_timeout = (
-            float(timeout)
-            if isinstance(timeout, (int, float)) and timeout > 0
-            else _DEFAULT_TIMEOUT_SECONDS
-        )
+        effective_timeout = _stream_timeout_seconds(timeout)
 
         with self._lock:
             self._check_request(epoch)
@@ -730,11 +758,13 @@ class AntigravityClient:
                 with self._lock:
                     self._check_request(epoch)
                     rules = self._sync_workspace_rules(messages_list)
+                    quota_log = QuotaLog(self._isolated_gemini_dir)
                     proc = self._get_or_spawn_worker(resolved_model, effort)
                     history = self._worker_history
                     is_continuation = _messages_match_prefix(history, messages_list)
                     if history and not is_continuation:
                         self._terminate_worker_locked()
+                        quota_log = QuotaLog(self._isolated_gemini_dir)
                         proc = self._get_or_spawn_worker(resolved_model, effort)
 
                 if is_continuation:
@@ -757,6 +787,7 @@ class AntigravityClient:
                         # respawn a worker for the invalidated request.
                         self._check_request(epoch)
                         self._terminate_worker_locked()
+                        quota_log = QuotaLog(self._isolated_gemini_dir)
                         proc = self._get_or_spawn_worker(resolved_model, effort)
                     prompt_payload = _format_messages_as_prompt(
                         messages_list, model=resolved_model, tools=tools, tool_choice=tool_choice,
@@ -784,6 +815,7 @@ class AntigravityClient:
                     usage_baseline=worker_usage_baseline,
                     thinking_reader=thinking_reader,
                     cancel_event=epoch,
+                    quota_log=quota_log,
                 )
             except BaseException:
                 if thinking_reader is not None:

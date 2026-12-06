@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -685,59 +686,77 @@ def build_child_env(isolated_home: Path | str) -> dict[str, str]:
     return env
 
 
-def _check_early_quota_error(
-    gemini_dir: Path | str | None,
-    min_mtime: float | None = None,
-) -> str | None:
-    """Check isolated agy logs for early RESOURCE_EXHAUSTED / 429 quota exhaustion.
+class AntigravityRateLimitError(RuntimeError):
+    status_code = 429
+    code = "resource_exhausted"
 
-    agy internally retries 429s up to 8 times with exponential backoff (~140s)
-    without emitting anything to stdout. Detecting this early allows fast failover.
-    """
-    if not gemini_dir:
+
+_QUOTA_LIMIT = re.compile(r"\b(?:(?:individual|third.party) quota reached|quota exceeded)\b", re.I)
+_RATE_LIMIT = re.compile(r"\b(?:RESOURCE_EXHAUSTED|(?:HTTP|code|status(?: code)?)\s*[:=]?\s*429)\b", re.I)
+_QUOTA_RESET = re.compile(r"\bresets in ([0-9]+[dhms](?:\s*[0-9]+[dhms])*)\b", re.I)
+_LOG_TAIL_BYTES = 16 * 1024
+
+
+class QuotaLog:
+    """Inspect only log bytes produced after this request began."""
+
+    def __init__(self, gemini_dir: Path | str):
+        self._log_dir = Path(gemini_dir) / "log"
+        self._baseline = {
+            path: (stat.st_dev, stat.st_ino, stat.st_size)
+            for path, stat in self._logs()
+        }
+
+    def _logs(self):
+        for path in self._log_dir.glob("cli-*.log"):
+            try:
+                yield path, path.stat()
+            except OSError:
+                continue
+
+    def error(self, *, explicit_only: bool = True) -> AntigravityRateLimitError | None:
+        generic_limit = False
+        for path, stat in sorted(self._logs(), key=lambda item: item[1].st_mtime_ns, reverse=True):
+            before = self._baseline.get(path)
+            offset = 0
+            if before and before[:2] == (stat.st_dev, stat.st_ino) and stat.st_size >= before[2]:
+                offset = before[2]
+            if stat.st_size == offset:
+                continue
+            try:
+                with path.open("rb") as log:
+                    # Use the stat of the opened file in case the path rotated.
+                    actual = os.fstat(log.fileno())
+                    if (stat.st_dev, stat.st_ino) != (actual.st_dev, actual.st_ino):
+                        continue
+                    end = min(stat.st_size, actual.st_size)
+                    start = max(offset, end - _LOG_TAIL_BYTES)
+                    if start >= end:
+                        continue
+                    log.seek(start)
+                    if start:
+                        log.seek(start - 1)
+                        if log.read(1) != b"\n":
+                            log.readline(end - start)
+                    data = log.read(end - log.tell()).decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in reversed(data.splitlines()):
+                if not _RATE_LIMIT.search(line):
+                    continue
+                quota = _QUOTA_LIMIT.search(line)
+                if quota:
+                    detail = quota.group().capitalize() + "."
+                    reset = _QUOTA_RESET.search(line)
+                    if reset:
+                        detail += f" Resets in {reset[1]}."
+                    return AntigravityRateLimitError(
+                        f"Antigravity model error: RESOURCE_EXHAUSTED (code 429): {detail}"
+                    )
+                generic_limit = True
+        if generic_limit and not explicit_only:
+            return AntigravityRateLimitError(
+                "Antigravity model error: RESOURCE_EXHAUSTED (code 429): "
+                "Rate limit or upstream rejection; exhausted quota not confirmed."
+            )
         return None
-    log_dir = Path(gemini_dir) / "log"
-    if not log_dir.is_dir():
-        return None
-
-    try:
-        log_files = sorted(
-            log_dir.glob("cli-*.log"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if not log_files:
-            return None
-
-        latest_log = log_files[0]
-        if min_mtime is not None:
-            # Allow 2.0s margin for filesystem timestamp resolution
-            if latest_log.stat().st_mtime < (min_mtime - 2.0):
-                return None
-
-        with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 16384))
-            content = f.read()
-
-        for line in reversed(content.splitlines()):
-            if "RESOURCE_EXHAUSTED" in line and (
-                "Individual quota reached" in line
-                or "quota exceeded" in line.lower()
-                or "code 429" in line
-            ):
-                start = line.find("RESOURCE_EXHAUSTED")
-                if start != -1:
-                    detail = line[start:]
-                    retrying_idx = detail.rfind("), retrying in")
-                    if retrying_idx != -1:
-                        detail = detail[:retrying_idx]
-                    if detail.count("(") < detail.count(")"):
-                        detail = detail.rstrip(")")
-                    return detail.strip()
-                return line.strip()
-    except Exception:
-        pass
-    return None
-

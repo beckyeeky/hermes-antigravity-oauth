@@ -13,15 +13,16 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 try:
-    from .process import _check_early_quota_error
+    from .process import AntigravityRateLimitError, QuotaLog
     from .prompt import _local_media_kind, _longest_tool_call_prefix_match, _parse_tool_block, media_reference_paths
     from . import native_tools as _native_tools
 except ImportError:
-    from process import _check_early_quota_error
+    from process import AntigravityRateLimitError, QuotaLog
     from prompt import _local_media_kind, _longest_tool_call_prefix_match, _parse_tool_block, media_reference_paths
     import native_tools as _native_tools
 
@@ -296,6 +297,9 @@ class AntigravityStream(Iterator[Any]):
         usage_baseline: dict[str, int] | None = None,
         thinking_reader: Any = None,
         cancel_event: threading.Event | None = None,
+        quota_log: QuotaLog | None = None,
+        oneshot_cleanup: Callable[[subprocess.Popen], None] | None = None,
+        gemini_dir: Path | None = None,
     ):
         # Loud pairing, not a defaulted bool (review nit): a future site
         # passing worker_lock WITHOUT worker_lock_held would silently never
@@ -314,6 +318,9 @@ class AntigravityStream(Iterator[Any]):
             )
         self._thinking_reader = thinking_reader
         self._cancel_event = cancel_event
+        self._quota_log = quota_log
+        self._oneshot_cleanup = oneshot_cleanup
+        self._gemini_dir = gemini_dir or getattr(client, "_isolated_gemini_dir", None)
         self._reader_stop = threading.Event()
         self._reader_thread = None
         self._thinking_next_poll = 0.0
@@ -345,7 +352,7 @@ class AntigravityStream(Iterator[Any]):
         self._closed = False
         self._interrupted = False
         self._finished = False
-        self._early_error: str | None = None
+        self._early_error: AntigravityRateLimitError | None = None
         self._generator = self._stream_generator()
         # Private single-thread executor for the async path, created lazily on
         # the first __anext__ (sync consumers never create one, and a retired
@@ -554,6 +561,8 @@ class AntigravityStream(Iterator[Any]):
                 if self._cancel_event is None or not self._cancel_event.is_set():
                     self.client._active_processes.discard(self.proc)
                     self.client._terminate_process(self.proc)
+                    if self._oneshot_cleanup is not None:
+                        self._oneshot_cleanup(self.proc)
         # Retire the private async executor, if the async path created one.
         # Same discipline as the exhaustion path in __next__ (see
         # _retire_executor); a second call is a harmless no-op because an
@@ -633,8 +642,7 @@ class AntigravityStream(Iterator[Any]):
 
     def _resolve_truncated(self, params: dict[str, Any], native: str) -> dict[str, Any] | None:
         """Full tool arguments from agy's transcript when the stream event only carried a preview."""
-        from pathlib import Path
-        dirs = [getattr(self.client, "_isolated_gemini_dir", None),
+        dirs = [self._gemini_dir,
                 Path.home() / ".gemini" / "antigravity-cli"]
         full = _native_tools.restore_truncated(params, native, self.conversation_id or "", [d for d in dirs if d])
         if full is None:
@@ -752,19 +760,18 @@ class AntigravityStream(Iterator[Any]):
         output_truncated = False
         start_time = time.monotonic()
 
-        gemini_dir = getattr(self.client, "_isolated_gemini_dir", None)
         next_quota_check = start_time + _QUOTA_CHECK_INTERVAL_SECONDS
         watchdog_stop = threading.Event()
         watchdog_thread: threading.Thread | None = None
 
-        if gemini_dir:
+        if self._quota_log is not None:
             def _watchdog_loop() -> None:
                 while not watchdog_stop.wait(timeout=0.3):
                     if self._closed or (self._cancel_event is not None and self._cancel_event.is_set()):
                         return
                     if time.monotonic() - start_time < 1.0:
                         continue
-                    quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_time)
+                    quota_err = self._quota_log.error()
                     if quota_err:
                         self._early_error = quota_err
                         logger.warning(
@@ -785,7 +792,7 @@ class AntigravityStream(Iterator[Any]):
             while time.monotonic() < deadline:
                 self._check_cancelled()
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._early_error
 
                 line = self._read_line(deadline)
                 self._check_cancelled()
@@ -796,7 +803,7 @@ class AntigravityStream(Iterator[Any]):
                     for thinking_delta in self._thinking_reader.poll(self.conversation_id):
                         yield self._make_chunk(reasoning_content=thinking_delta)
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._early_error
 
                 if line is None:
                     # Idle poll slice: no stdout yet, loop to service the
@@ -810,9 +817,9 @@ class AntigravityStream(Iterator[Any]):
                     # log (never on stdout) several seconds later, so this is the
                     # only place that sees it. Cost: one 16 KB tail read per
                     # second, on the thread already blocked on stdout.
-                    if gemini_dir and time.monotonic() >= next_quota_check:
+                    if self._quota_log is not None and time.monotonic() >= next_quota_check:
                         next_quota_check = time.monotonic() + _QUOTA_CHECK_INTERVAL_SECONDS
-                        quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_time)
+                        quota_err = self._quota_log.error()
                         if quota_err:
                             self._early_error = quota_err
                             logger.warning(
@@ -820,7 +827,7 @@ class AntigravityStream(Iterator[Any]):
                                 quota_err,
                             )
                             self.client._terminate_process(self.proc)
-                            raise RuntimeError(f"Antigravity model error: {quota_err}")
+                            raise quota_err
                     continue
                 if not line:
                     # `_read_line` returns an empty string exclusively on EOF of the
@@ -1042,6 +1049,21 @@ class AntigravityStream(Iterator[Any]):
                     has_content = True
                     yield self._make_chunk(content=text_buffer)
 
+            # agy can emit an empty SUCCESS result and exit cleanly after a
+            # quota failure. Check the current turn before treating it as
+            # context overflow. A generic 429 can precede a successful retry.
+            self._check_cancelled()
+            if (
+                self._quota_log is not None
+                and not neutralized_tool_step
+                and not output_truncated
+                and not has_content
+                and not has_tool_calls
+            ):
+                quota_error = self._quota_log.error(explicit_only=status == "SUCCESS")
+                if quota_error is not None:
+                    raise quota_error
+
             if not self.is_worker:
                 try:
                     self.proc.wait(timeout=3.0)
@@ -1076,7 +1098,7 @@ class AntigravityStream(Iterator[Any]):
                 # success:`), which this one was missing.
 
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._early_error
 
                 # A result carrying an "error" field fails the turn whatever
                 # its status says (status was not the only failure channel:
@@ -1103,9 +1125,6 @@ class AntigravityStream(Iterator[Any]):
                 # not this exit-code one. A real nonzero exit keeps the
                 # quota/exit-code raise's priority over the generic one.
                 if not neutralized_tool_step and not has_tool_calls and not has_content and returncode not in (None, 0):
-                    quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_time)
-                    if quota_err:
-                        raise RuntimeError(f"Antigravity model error: {quota_err}")
                     err_detail = error_msg or stderr_out.strip() or f"Process exited with return code {returncode}"
                     raise RuntimeError(f"Antigravity execution failed: {err_detail}")
 
@@ -1139,7 +1158,7 @@ class AntigravityStream(Iterator[Any]):
                     )
             else:
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._early_error
 
                 # A result carrying an "error" field fails the turn whatever
                 # its status says. This is the incident shape: agy's pubsub
@@ -1168,9 +1187,6 @@ class AntigravityStream(Iterator[Any]):
                 # fast-crash ("worker process exited with return code 1" /
                 # "didn't answer after 3 attempts"), task t_004f4153.
                 if not neutralized_tool_step and not has_tool_calls and not has_content and worker_exit not in (None, 0):
-                    quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_time)
-                    if quota_err:
-                        raise RuntimeError(f"Antigravity model error: {quota_err}")
                     # Surface whatever agy wrote to stderr before this crash:
                     # without it, Hermes could not tell "agy answered
                     # nothing" from "agy printed its own error and this
