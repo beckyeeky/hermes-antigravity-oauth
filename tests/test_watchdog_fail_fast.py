@@ -191,10 +191,9 @@ class PrintTimeoutArgTests(unittest.TestCase):
         if self._original is not None:
             os.environ["ANTIGRAVITY_PRINT_TIMEOUT"] = self._original
 
-    def test_default_is_bounded(self):
+    def test_default_is_opt_in_empty(self):
         argv = self.argv()
-        self.assertEqual(argv[0], "--print-timeout")
-        self.assertTrue(argv[1].endswith("s"))
+        self.assertEqual(argv, [])
 
     def test_disabled_values(self):
         import os

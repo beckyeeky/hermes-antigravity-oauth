@@ -149,6 +149,45 @@ def _result_reports_output_limit(result: Any) -> bool:
     return False
 
 
+# Inactivity watchdog (stall guard). Hermes drives this provider through its
+# non-streaming path, whose only stale detector is the whole-request timeout
+# (gateway_timeout, 1800 s in long-job profiles). A silent agy hang therefore
+# cost 30 minutes. The stream itself knows when agy last showed any sign of
+# life (a stdout event or a thinking delta), so a stall is detected here.
+# Measured on agy 1.5.22 with gemini-4-neon-xhigh (3 Dec 2026): thinking
+# emits no stdout event, but the thinking side channel delivers reasoning,
+# and the longest silent gap of a 373 s / 38k-token turn was 9.3 s. 180 s
+# leaves ~20x headroom (large prompts prefill longer before the first event).
+_DEFAULT_IDLE_TIMEOUT_SECONDS = 180.0
+# Output cap. agy has no max-output flag; the plugin counts what the turn
+# produces (streamed text + thinking, or agy's own step usage when larger)
+# and stops a runaway turn. A legitimate long xhigh answer measured 38k
+# tokens; the runaway turn of the incident produced 129k.
+_DEFAULT_MAX_OUTPUT_TOKENS = 64000
+# Rough chars-per-token estimate for streamed text before agy reports usage.
+_CHARS_PER_TOKEN = 4
+
+
+def _env_number(name: str, default: float) -> float:
+    """Non-negative float from the environment; unset/invalid -> default, 0 disables."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def idle_timeout_seconds() -> float:
+    return _env_number("ANTIGRAVITY_IDLE_TIMEOUT_SECONDS", _DEFAULT_IDLE_TIMEOUT_SECONDS)
+
+
+def max_output_tokens() -> int:
+    return int(_env_number("ANTIGRAVITY_MAX_OUTPUT_TOKENS", _DEFAULT_MAX_OUTPUT_TOKENS))
+
+
 class _UsageDeltas(NamedTuple):
     """Per-turn usage derived from cumulative worker-session counters."""
 
@@ -740,6 +779,31 @@ class AntigravityStream(Iterator[Any]):
             return "no result event, process still alive"
         return f"no result event, process exited with return code {process_exit}"
 
+    def _turn_output_tokens(self, usage_data: dict[str, Any], usage_start: dict[str, int]) -> int:
+        """Output tokens of THIS turn from agy's (possibly cumulative) usage, read-only."""
+        try:
+            value = int(usage_data.get("output_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        if self.is_worker:
+            start = usage_start.get("output_tokens")
+            if start is not None and value >= start:
+                return value - start
+        return value
+
+    def _kill_runaway_process(self) -> None:
+        """Stop the agy process of this turn immediately (output cap).
+
+        The worker cannot resume mid-generation, so it is retired; the next
+        turn respawns it with the full history Hermes sends.
+        """
+        if self.is_worker:
+            with self.client._lock:
+                if self.proc is self.client._worker_proc:
+                    self.client._terminate_worker_locked()
+                    return
+        self.client._terminate_process(self.proc)
+
     def _stream_generator(self) -> Iterator[Any]:
         deadline = time.monotonic() + self.timeout
         text_buffer = ""
@@ -758,7 +822,20 @@ class AntigravityStream(Iterator[Any]):
         success = False
         # agy cut the reply at the output cap (see _is_output_limit_error).
         output_truncated = False
+        # The plugin's own output cap stopped a runaway turn (see max_output_tokens).
+        output_capped = False
         start_time = time.monotonic()
+        idle_timeout = idle_timeout_seconds()
+        output_cap = max_output_tokens()
+        last_activity = start_time
+        text_chars = 0
+        thinking_chars = 0
+        tool_call_count = 0
+        step_output_tokens = 0
+        # Snapshot (never mutated) of the worker's cumulative counters at turn
+        # start, so the live output count of THIS turn can be read from agy's
+        # cumulative step usage without touching the accounting baseline.
+        usage_start = dict(self.usage_baseline or {}) if self.is_worker else {}
 
         next_quota_check = start_time + _QUOTA_CHECK_INTERVAL_SECONDS
         watchdog_stop = threading.Event()
@@ -798,25 +875,33 @@ class AntigravityStream(Iterator[Any]):
                 self._check_cancelled()
                 if self._closed:
                     break
+                if line is not None:
+                    last_activity = time.monotonic()
                 if self._thinking_reader is not None and time.monotonic() >= self._thinking_next_poll:
                     self._thinking_next_poll = time.monotonic() + 0.1
                     for thinking_delta in self._thinking_reader.poll(self.conversation_id):
+                        last_activity = time.monotonic()
+                        thinking_chars += len(thinking_delta)
                         yield self._make_chunk(reasoning_content=thinking_delta)
+                    # A pure-thinking runaway emits no stdout event, so the
+                    # output cap is also checked on the thinking side channel.
+                    if output_cap > 0 and thinking_chars // _CHARS_PER_TOKEN >= output_cap:
+                        logger.warning(
+                            "Antigravity output cap: turn produced ~%d thinking tokens without an answer "
+                            "(cap %d, %.0fs, conversation=%s); stopping agy.",
+                            thinking_chars // _CHARS_PER_TOKEN, output_cap,
+                            time.monotonic() - start_time, self.conversation_id or "-",
+                        )
+                        output_capped = True
+                        output_truncated = True
+                        self._kill_runaway_process()
+                        break
                 if self._early_error:
                     raise self._early_error
 
                 if line is None:
                     # Idle poll slice: no stdout yet, loop to service the
-                    # thinking reader and early-error checks.
-                    #
-                    # The early-429 check runs HERE, inline, and not only in the
-                    # agy-quota-watchdog thread: that thread stops on the first
-                    # parsed event (``init``, emitted ~2s in, before any model
-                    # request), because its closure keeps an abandoned stream from
-                    # being GC-collectable. A silent 429 appears only in agy's own
-                    # log (never on stdout) several seconds later, so this is the
-                    # only place that sees it. Cost: one 16 KB tail read per
-                    # second, on the thread already blocked on stdout.
+                    # thinking reader, early-error checks, and stall guard.
                     if self._quota_log is not None and time.monotonic() >= next_quota_check:
                         next_quota_check = time.monotonic() + _QUOTA_CHECK_INTERVAL_SECONDS
                         quota_err = self._quota_log.error()
@@ -828,6 +913,17 @@ class AntigravityStream(Iterator[Any]):
                             )
                             self.client._terminate_process(self.proc)
                             raise quota_err
+                    silent_for = time.monotonic() - last_activity
+                    if idle_timeout > 0 and silent_for >= idle_timeout:
+                        logger.warning(
+                            "Antigravity stall: no agy event for %.0fs (limit %.0fs, conversation=%s, "
+                            "turn age %.0fs); killing the agy process so Hermes can retry.",
+                            silent_for, idle_timeout, self.conversation_id or "-",
+                            time.monotonic() - start_time,
+                        )
+                        raise RuntimeError(
+                            f"Antigravity execution failed: agy stalled (no output for {silent_for:.0f}s)"
+                        )
                     continue
                 if not line:
                     # `_read_line` returns an empty string exclusively on EOF of the
@@ -878,6 +974,7 @@ class AntigravityStream(Iterator[Any]):
                             logger.info("Antigravity native tool '%s' re-issued as Hermes tool '%s'.",
                                         step.get("tool_name"), call.function.name)
                             has_tool_calls = True
+                            tool_call_count += 1
                             text_buffer = ""
                             yield self._make_chunk(tool_calls=[call])
                             self.close()
@@ -898,6 +995,7 @@ class AntigravityStream(Iterator[Any]):
                         break
                     if "usage" in step:
                         usage_data = step["usage"]
+                        step_output_tokens = self._turn_output_tokens(usage_data, usage_start)
 
                     # Display-only metadata: never merge thinking into answer/tool text.
                     # The stream's own thinking_delta is authoritative; the DB
@@ -906,11 +1004,30 @@ class AntigravityStream(Iterator[Any]):
                     # the same reasoning is not delivered twice.
                     thinking_delta = step.get("thinking_delta")
                     if isinstance(thinking_delta, str) and thinking_delta:
+                        thinking_chars += len(thinking_delta)
                         if self._thinking_reader is not None and not self._thinking_reader.closed:
                             self._thinking_reader.close()
                         yield self._make_chunk(reasoning_content=thinking_delta)
 
                     text_delta = step.get("text_delta")
+                    if text_delta:
+                        text_chars += len(text_delta)
+                    if output_cap > 0:
+                        produced = max(step_output_tokens, (text_chars + thinking_chars) // _CHARS_PER_TOKEN)
+                        if produced >= output_cap:
+                            # Runaway generation (incident: one turn spent 19 min
+                            # on 129k output tokens). Stop agy now; complete tool
+                            # calls already parsed are still delivered.
+                            logger.warning(
+                                "Antigravity output cap: turn produced ~%d tokens (cap %d, text %d chars, "
+                                "thinking %d chars, %d tool calls, %.0fs, conversation=%s); stopping agy.",
+                                produced, output_cap, text_chars, thinking_chars, tool_call_count,
+                                time.monotonic() - start_time, self.conversation_id or "-",
+                            )
+                            output_capped = True
+                            output_truncated = True
+                            self._kill_runaway_process()
+                            break
                     if text_delta:
                         if not self.has_tools:
                             has_content = True
@@ -935,6 +1052,7 @@ class AntigravityStream(Iterator[Any]):
                                         parsed_calls, extra_text = _parse_tool_block(block)
                                         if parsed_calls:
                                             has_tool_calls = True
+                                            tool_call_count += len(parsed_calls)
                                             for call_delta in parsed_calls:
                                                 yield self._make_chunk(tool_calls=[call_delta])
                                         if extra_text and not has_tool_calls:
@@ -1037,6 +1155,7 @@ class AntigravityStream(Iterator[Any]):
                     parsed_calls, extra_text = _parse_tool_block(text_buffer)
                     if parsed_calls:
                         has_tool_calls = True
+                        tool_call_count += len(parsed_calls)
                         for call_delta in parsed_calls:
                             yield self._make_chunk(tool_calls=[call_delta])
                     if extra_text and not has_tool_calls:
@@ -1124,7 +1243,7 @@ class AntigravityStream(Iterator[Any]):
                 # produced nothing is the empty-result raise's job below,
                 # not this exit-code one. A real nonzero exit keeps the
                 # quota/exit-code raise's priority over the generic one.
-                if not neutralized_tool_step and not has_tool_calls and not has_content and returncode not in (None, 0):
+                if not neutralized_tool_step and not output_truncated and not has_tool_calls and not has_content and returncode not in (None, 0):
                     err_detail = error_msg or stderr_out.strip() or f"Process exited with return code {returncode}"
                     raise RuntimeError(f"Antigravity execution failed: {err_detail}")
 
@@ -1186,7 +1305,7 @@ class AntigravityStream(Iterator[Any]):
                 # and is the confirmed root cause of the antigravity-oauth
                 # fast-crash ("worker process exited with return code 1" /
                 # "didn't answer after 3 attempts"), task t_004f4153.
-                if not neutralized_tool_step and not has_tool_calls and not has_content and worker_exit not in (None, 0):
+                if not neutralized_tool_step and not output_truncated and not has_tool_calls and not has_content and worker_exit not in (None, 0):
                     # Surface whatever agy wrote to stderr before this crash:
                     # without it, Hermes could not tell "agy answered
                     # nothing" from "agy printed its own error and this
@@ -1247,7 +1366,11 @@ class AntigravityStream(Iterator[Any]):
                         )
                     )
 
-            if output_truncated:
+            if output_capped and has_tool_calls:
+                # The cap stopped a turn whose tool calls were already
+                # complete: deliver them as a normal tool turn.
+                finish_reason = "tool_calls"
+            elif output_truncated:
                 finish_reason = "length"
             else:
                 finish_reason = "tool_calls" if has_tool_calls else "stop"
@@ -1310,6 +1433,18 @@ class AntigravityStream(Iterator[Any]):
             success = False
             raise
         finally:
+            # One diagnostic line per turn: where the output went (text vs.
+            # thinking vs. tool calls) and how the turn ended, so a runaway
+            # or discarded turn can be explained from agent.log alone.
+            logger.info(
+                "Antigravity turn: conversation=%s worker=%s %.1fs text=%d chars thinking=%d chars "
+                "tool_calls=%d out_tokens=%d result=%s status=%s outcome=%s",
+                self.conversation_id or "-", self.is_worker, time.monotonic() - start_time,
+                text_chars, thinking_chars, tool_call_count, step_output_tokens, saw_result,
+                status or "-",
+                "capped" if output_capped else "truncated" if output_truncated
+                else "ok" if success else "neutralized" if neutralized_tool_step else "failed",
+            )
             self._stop_optional_readers()
             watchdog_stop.set()
             if watchdog_thread and watchdog_thread.is_alive():
@@ -1326,6 +1461,11 @@ class AntigravityStream(Iterator[Any]):
                             self.client._worker_conversation_id = self.conversation_id
                             self.client._update_worker_history(self.messages)
                         self._release_worker_lock_once()
+                if success and not self._interrupted:
+                    schedule_reap = getattr(self.client, "_schedule_worker_idle_reap", None)
+                    if callable(schedule_reap):
+                        with contextlib.suppress(Exception):
+                            schedule_reap()
                 if not success or self._interrupted:
                     self.close()
             else:
