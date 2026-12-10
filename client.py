@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -101,15 +102,41 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 300.0
 
-# Backstop contra turno que nunca retorna. O agy, quando o backend devolve 429
-# (Resource Exhausted), entra em exponential backoff interno (~140s) sem emitir
-# NADA no stdout — o turno fica pendurado até o timeout do Hermes. O
-# --print-timeout faz o agy encerrar o turno e devolver um result estruturado
-# (finished_reason=print_timeout) em vez de pendurar. Fica abaixo dos 300s do
-# Hermes de propósito, para a falha ser nossa, com mensagem clara.
-# Ajuste com ANTIGRAVITY_PRINT_TIMEOUT (valor em segundos, "0"/"off" desliga).
+# A persistent agy worker that has served no turn for this long is retired.
+# Hermes can drop a client without calling close() (cache eviction retires
+# shared clients with "fd_release=deferred_to_gc"; a stale-call or interrupt
+# abort from another thread defers the close), and an agy worker outlived its
+# session by 12+ hours that way. The next turn simply respawns the worker.
+_DEFAULT_WORKER_IDLE_SECONDS = 900.0
+
+
+def _worker_idle_seconds() -> float:
+    raw = os.environ.get("ANTIGRAVITY_WORKER_IDLE_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_WORKER_IDLE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return _DEFAULT_WORKER_IDLE_SECONDS
+    return value if value >= 0 else _DEFAULT_WORKER_IDLE_SECONDS
+
+
+def _kill_processes(processes: set) -> None:
+    """GC finalizer: kill every agy process a dropped client still owns.
+
+    Holds no reference to the client (weakref.finalize requirement); the set
+    is the client's own ``_active_processes``, which always contains the
+    persistent worker.
+    """
+    for proc in tuple(processes):
+        with contextlib.suppress(Exception):
+            _kill_process_tree(proc)
+    processes.clear()
+
+
+# Optional hard --print-timeout backstop passed to agy when ANTIGRAVITY_PRINT_TIMEOUT
+# is explicitly set (value in seconds or duration string such as "4m").
 _PRINT_TIMEOUT_ENV = "ANTIGRAVITY_PRINT_TIMEOUT"
-_PRINT_TIMEOUT_DEFAULT_SECONDS = 240
 
 
 def _stream_timeout_seconds(timeout: Any) -> float:
@@ -121,8 +148,8 @@ def _stream_timeout_seconds(timeout: Any) -> float:
 
 
 def print_timeout_arg() -> list[str]:
-    """Return the ``--print-timeout`` argv pair, or [] when disabled."""
-    raw = os.getenv(_PRINT_TIMEOUT_ENV, str(_PRINT_TIMEOUT_DEFAULT_SECONDS)).strip().lower()
+    """Return the ``--print-timeout`` argv pair when explicitly enabled, or [] when disabled."""
+    raw = os.getenv(_PRINT_TIMEOUT_ENV, "").strip().lower()
     if raw in {"", "0", "off", "none", "false", "no"}:
         return []
     # Só um número puro ganha a unidade de segundos; "30" -> "30s", mas "2m"
@@ -358,6 +385,10 @@ class AntigravityClient:
         self._worker_media_rules: frozenset[str] = frozenset()
         self._materialized_media: set[str] = set()
         self._worker_lock = threading.Lock()
+        self._worker_last_used = time.monotonic()
+        # Last line of defence against orphaned agy processes: if Hermes drops
+        # this client without close(), the GC finalizer still kills them.
+        self._process_finalizer = weakref.finalize(self, _kill_processes, self._active_processes)
         self._request_epoch = threading.Event()
 
     @staticmethod
@@ -412,7 +443,20 @@ class AntigravityClient:
         if self.is_closed:
             raise RuntimeError("AntigravityClient is closed.")
 
+    def _schedule_worker_idle_reap(self) -> None:
+        """Record the end of a worker turn and register with the shared idle reaper."""
+        with self._lock:
+            self._worker_last_used = time.monotonic()
+        if _worker_idle_seconds() > 0 and not self.is_closed:
+            _IdleReaper.watch(self)
+
+    def _mark_worker_busy(self) -> None:
+        """Reset the idle clock: a request is starting or the client is closing."""
+        with self._lock:
+            self._worker_last_used = time.monotonic()
+
     def close(self) -> None:
+        self._mark_worker_busy()
         # Phase 1 -- terminate every child process BEFORE the workspace is
         # touched (issue #4): on Windows a still-running agy keeps
         # conversations/*.db open, and taskkill /F /T is asynchronous, so
@@ -572,6 +616,7 @@ class AntigravityClient:
             changed = getattr(self, "_rules_digest", None) not in (None, digest)
             self._rules_digest = digest
         if changed:
+            logger.info("Antigravity: respawning agy worker: workspace rules (system prompt) changed")
             self._terminate_worker()
         return True
 
@@ -585,6 +630,12 @@ class AntigravityClient:
             ):
                 return self._worker_proc
 
+            if self._worker_proc is not None:
+                if self._worker_proc.poll() is not None:
+                    reason = f"worker exited (code {self._worker_proc.poll()})"
+                else:
+                    reason = f"model/effort changed ({self._worker_model}/{self._worker_effort} -> {model}/{effort})"
+                logger.info("Antigravity: respawning agy worker: %s", reason)
             self._terminate_worker_locked()
 
             cmd_args = [self._command, "--input-format", "stream-json", *self._args]
@@ -747,6 +798,7 @@ class AntigravityClient:
                 extra_kwargs.get("_agy_session_id"), extra_kwargs.get("_agy_request_token"), client=self
             )
         effective_timeout = _stream_timeout_seconds(timeout)
+        self._mark_worker_busy()
 
         with self._lock:
             self._check_request(epoch)
@@ -763,6 +815,12 @@ class AntigravityClient:
                     history = self._worker_history
                     is_continuation = _messages_match_prefix(history, messages_list)
                     if history and not is_continuation:
+                        logger.info(
+                            "Antigravity: respawning agy worker: history is not a continuation "
+                            "(worker had %d messages, request has %d; earlier messages changed, "
+                            "e.g. compression or tool-output pruning)",
+                            len(history), len(messages_list),
+                        )
                         self._terminate_worker_locked()
                         quota_log = QuotaLog(self._isolated_gemini_dir)
                         proc = self._get_or_spawn_worker(resolved_model, effort)
@@ -786,6 +844,7 @@ class AntigravityClient:
                         # Cancellation can itself cause BrokenPipe; never
                         # respawn a worker for the invalidated request.
                         self._check_request(epoch)
+                        logger.info("Antigravity: respawning agy worker: stdin write failed (worker died)")
                         self._terminate_worker_locked()
                         quota_log = QuotaLog(self._isolated_gemini_dir)
                         proc = self._get_or_spawn_worker(resolved_model, effort)
@@ -834,6 +893,7 @@ class AntigravityClient:
                 return collect_stream_completion(stream_iter, reasoning_emitter=reasoning_emitter)
             finally:
                 stream_iter.close()
+        logger.info("Antigravity: worker busy with another request; running this one in a one-shot agy process")
         return self._run_oneshot_completion(
             model=resolved_model,
             effort=effort,
@@ -845,3 +905,68 @@ class AntigravityClient:
             reasoning_emitter=reasoning_emitter,
             epoch=epoch,
         )
+
+
+class _IdleReaper:
+    """One process-wide daemon thread that retires idle persistent workers.
+
+    Clients are held weakly, so the reaper never keeps a dropped client
+    alive (the GC finalizer then kills its processes). A client is checked
+    only while it owns a worker; a running turn holds ``_worker_lock`` and
+    is skipped.
+    """
+
+    _lock = threading.Lock()
+    _clients: "weakref.WeakSet[AntigravityClient]" = weakref.WeakSet()
+    _thread: threading.Thread | None = None
+
+    @classmethod
+    def watch(cls, client: "AntigravityClient") -> None:
+        with cls._lock:
+            cls._clients.add(client)
+            if cls._thread is None or not cls._thread.is_alive():
+                cls._thread = threading.Thread(target=cls._run, name="agy-worker-idle-reaper", daemon=True)
+                cls._thread.start()
+
+    @classmethod
+    def _run(cls) -> None:
+        last_sweep = time.monotonic()
+        while True:
+            # Short ticks so a changed setting takes effect promptly; a sweep
+            # runs every idle/4 seconds (at most every 30 s).
+            time.sleep(0.2)
+            idle = _worker_idle_seconds()
+            if idle <= 0 or time.monotonic() - last_sweep < min(30.0, max(0.2, idle / 4)):
+                continue
+            last_sweep = time.monotonic()
+            with cls._lock:
+                clients = list(cls._clients)
+            for client in clients:
+                with contextlib.suppress(Exception):
+                    if _reap_idle_worker(client, idle):
+                        with cls._lock:
+                            cls._clients.discard(client)
+            del clients
+
+
+def _reap_idle_worker(client: "AntigravityClient", idle: float) -> bool:
+    """Retire ``client``'s worker if unused for ``idle`` seconds; True when nothing is left to watch."""
+    if client.is_closed:
+        return True
+    with client._lock:
+        worker_lock = client._worker_lock
+    if not worker_lock.acquire(blocking=False):
+        return False  # a turn is running
+    try:
+        with client._lock:
+            if client.is_closed or client._worker_proc is None:
+                return True
+            if client._worker_lock is not worker_lock:
+                return False
+            if time.monotonic() - client._worker_last_used < idle:
+                return False
+            logger.info("Antigravity: retiring agy worker after %.0fs without a request", idle)
+            client._terminate_worker_locked()
+            return True
+    finally:
+        worker_lock.release()
