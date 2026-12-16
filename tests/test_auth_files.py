@@ -118,7 +118,7 @@ class AuthFileCompatibilityTests(unittest.TestCase):
             real_probe = process._is_existing_file
 
             def fake_probe(path):
-                if str(path).startswith("/root/"):
+                if str(path).startswith("/root/.gemini/"):
                     return True  # pretend a stale legacy token lingers in /root
                 return real_probe(path)
 
@@ -248,6 +248,16 @@ class AuthFileCompatibilityTests(unittest.TestCase):
             self.assertTrue(os.path.islink(self_link), "self-path symlink must survive")
             self.assertTrue(self_link.exists(), "must not become a self-referential (ELOOP) link")
             self.assertEqual(os.path.realpath(self_link), os.path.realpath(external))
+
+    def test_isolated_home_links_unified_companion_files(self):
+        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as src_dir:
+            unified = _write_token(Path(src_dir) / "antigravity-oauth-token-unified")
+            session = Path(src_dir) / "antigravity-oauth-token-unified-session"
+            session.write_text("", encoding="utf-8")
+            with _scrubbed_env(HOME=cwd, ANTIGRAVITY_CONFIG_DIR=src_dir):
+                _, gemini_dir = setup_isolated_home(cwd)
+            self.assertTrue((gemini_dir / unified.name).exists())
+            self.assertTrue(os.path.lexists(gemini_dir / session.name))
 
 
 if __name__ == "__main__":
