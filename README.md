@@ -88,7 +88,7 @@ The unscoped `npx hermes-antigravity-oauth` remains the recommended route and ne
 | Env var | Default | Purpose |
 |---|---|---|
 | `ANTIGRAVITY_COMMAND` | `agy` | Path to the agy binary |
-| `ANTIGRAVITY_WORKSPACE_RULES` | `1` | `0` sends SOUL and system instructions inline instead of `GEMINI.md` |
+| `ANTIGRAVITY_WORKSPACE_RULES` | `0` | `1` writes SOUL and system instructions to `GEMINI.md`; `0` (default) sends them inline instead. The file channel is rejected by Google on some content with a false 429 ([#27](https://github.com/neerazz/hermes-antigravity-oauth/issues/27)) |
 | `ANTIGRAVITY_SANITIZE_RULES` | `1` | `0` sends the Hermes prompt verbatim; by default phrases that make the backend return a false `RESOURCE_EXHAUSTED (429)` are reworded (#27, #36) |
 | `ANTIGRAVITY_CONTEXT_LENGTH` | unset | Override Hermes' context metadata ([details](docs/internals.md#context-metadata-and-serving-limits)) |
 | `ANTIGRAVITY_IDLE_TIMEOUT_SECONDS` | `180` | Stall guard: a turn with no agy event and no thinking for this long is killed and fails retryably (`0` disables) |
