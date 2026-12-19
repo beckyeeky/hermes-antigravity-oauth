@@ -48,12 +48,7 @@ class AntigravityOAuthProfile(ProviderProfile):
     def supported_reasoning_efforts(
         self, model: str | None
     ) -> tuple[str, ...] | None:
-        if not model or _models.model_effort(model):
-            return ()
-        variants = _models.variants_for(model, _agy_client.resolve_agy_command())
-        if variants:
-            return tuple(variants)
-        return _models._CLI_EFFORTS if _models.supports_effort_flag(model) else ()
+        return _models.supported_efforts(model, _agy_client.resolve_agy_command())
 
     def build_api_kwargs_extras(
         self,

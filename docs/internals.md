@@ -18,8 +18,8 @@ uses that tier. Both worker and one-shot requests use the original ID from the
 table without an extra `--effort` flag.
 
 Full variant IDs always pass through unchanged, even with conflicting reasoning
-settings or unavailable discovery. Manual suffixless Gemini IDs outside the
-mapping retain agy's separate `--effort` flag.
+settings or unavailable discovery. Standalone native IDs expose no tier menu.
+Manual suffixless Gemini IDs absent from the catalog retain agy's separate `--effort` flag.
 
 Explicit discovery always refreshes the table. A new process can rebuild the
 mapping even when Hermes has cached the picker. Routing reuses the result in

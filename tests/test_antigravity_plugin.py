@@ -794,6 +794,10 @@ class AntigravityPluginTests(unittest.TestCase):
             self.assertEqual(profile.supported_reasoning_efforts("claude-test"), ("low", "high"))
             with profile.create_client() as client:
                 resolve = client._resolve_model_and_effort
+                for native in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"):
+                    self.assertEqual(profile.supported_reasoning_efforts(native), ())
+                    self.assertEqual(resolve(native, "max"), (native, None))
+                self.assertEqual(resolve("gemini-manual", "max"), ("gemini-manual", "max"))
                 for tier in ("low", "medium", "high", "xhigh"):
                     self.assertEqual(resolve("gemini-helium", tier), ("gemini-helium-" + tier, None))
                 self.assertEqual(resolve("gemini-helium"), ("gemini-helium-high", None))

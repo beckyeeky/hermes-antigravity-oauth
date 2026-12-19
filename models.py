@@ -89,12 +89,12 @@ def _parse_model_table(output: str) -> list[str] | None:
 
 class Catalog:
     def __init__(self, ids: list[str]):
-        native = set(ids)
+        self.native = frozenset(ids)
         groups: dict[str, dict[str, str]] = {}
         for model in ids:
             tier = model_effort(model)
             base = model.rpartition("-")[0]
-            if tier and base and base not in native and not model_effort(base):
+            if tier and base and base not in self.native and not model_effort(base):
                 groups.setdefault(base, {})[tier] = model
 
         # Keep singletons selectable by their exact ID. A saved family may
@@ -140,9 +140,16 @@ def discover(command: str, timeout: float = 15, *, refresh: bool = False) -> Cat
         return _cached_catalog
 
 
-def variants_for(model: str, command: str) -> dict[str, str]:
+def supported_efforts(model: str | None, command: str) -> tuple[str, ...]:
+    if not model or model_effort(model):
+        return ()
     catalog = discover(command)
-    return catalog.variants.get(model, {}) if catalog else {}
+    if catalog:
+        if model in catalog.native:
+            return ()
+        if model in catalog.variants:
+            return tuple(catalog.variants[model])
+    return _CLI_EFFORTS if supports_effort_flag(model) else ()
 
 
 def resolve_model_and_effort(
@@ -155,7 +162,10 @@ def resolve_model_and_effort(
     if not model or model_effort(model):
         return model or "", None
     effort = _normalize_effort(reasoning_effort)
-    variants = variants_for(model, command) if command else {}
+    catalog = discover(command) if command else None
+    if catalog and model in catalog.native:
+        return model, None
+    variants = catalog.variants.get(model) if catalog else None
     if variants:
         target = effort or ("high" if model == "gemini-helium" else "medium")
         rank = _CLI_EFFORTS.index(target)
