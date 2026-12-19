@@ -91,7 +91,7 @@ class AuthHandlerTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as out:
             auth.antigravity_auth_handler("add", SimpleNamespace())
         self.assertIn("signed in", out.getvalue())
-        self.assertIn("-m gemini-3.8-flash", out.getvalue())
+        self.assertIn("-m gemini-3.8-flash-high", out.getvalue())
 
     def test_add_failed_login_exits_nonzero(self):
         self._patch(self._fake_agy(SIGNED_OUT), keychain=False)

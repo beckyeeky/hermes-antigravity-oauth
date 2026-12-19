@@ -16,8 +16,10 @@ import tempfile
 from typing import Any
 
 try:
+    from .models import Catalog
     from .process import _no_window, is_authenticated, resolve_agy_command
 except ImportError:  # flat source tree under test
+    from models import Catalog
     from process import _no_window, is_authenticated, resolve_agy_command
 
 PROVIDER_ID = "antigravity-oauth"
@@ -96,14 +98,7 @@ def _add(args: Any) -> None:
     if not ok:
         raise SystemExit(f"Sign-in did not complete (agy exit {rc}; {detail}).")
     print(f"\n{PROVIDER_ID}: signed in. {detail}.")
-    print(f"Use it: hermes --provider {PROVIDER_ID} -m {_base_model(models[0])}")
-
-
-def _base_model(model_id: str) -> str:
-    for suffix in ("-high", "-medium", "-low"):
-        if model_id.startswith("gemini-") and model_id.endswith(suffix):
-            return model_id[: -len(suffix)]
-    return model_id
+    print(f"Use it: hermes --provider {PROVIDER_ID} -m {Catalog(models).options[0]}")
 
 
 def _status(args: Any) -> None:

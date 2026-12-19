@@ -82,6 +82,7 @@ class AntigravityPluginTests(unittest.TestCase):
         # under another account's home, and on macOS the tester's real
         # ~/Library/Keychains, which setup_isolated_home() would link into the
         # throwaway home. Pin all three for every test.
+        self.enterContext(patch("models.discover", return_value=None))
         patcher_auth = patch("client.is_authenticated", return_value=True)
         patcher_token = patch("client.resolve_real_token_path", return_value=None)
         patcher_cmd = patch("client.resolve_agy_command", return_value="agy")
@@ -726,7 +727,8 @@ class AntigravityPluginTests(unittest.TestCase):
         for model in ("flash", "default", "sonnet", "claude-sonnet-5-5", "gpt-oss-120b"):
             self.assertEqual(resolve_model_and_effort(model, "high"), (model, None))
 
-    def test_profile_supported_reasoning_efforts(self):
+    @patch("antigravity_plugin_entry.models.discover", return_value=None)
+    def test_profile_supported_reasoning_efforts(self, _discovery):
         profile = get_provider_profile("antigravity-oauth")
         for model in self._LIVE_IDS + self._FUTURE_IDS + (None, "claude-sonnet-5-5"):
             self.assertEqual(profile.supported_reasoning_efforts(model), ())
@@ -740,16 +742,19 @@ class AntigravityPluginTests(unittest.TestCase):
     def _fetch_fixture(self, output, returncode=0):
         # Patch the package-qualified client used by the registered profile.
         with patch("antigravity_plugin_entry.client.resolve_agy_command", return_value="fixture-agy"), patch.object(
-            _pkg.subprocess, "run", return_value=SimpleNamespace(stdout=output, returncode=returncode)
+            subprocess, "run", return_value=SimpleNamespace(stdout=output, returncode=returncode)
         ) as run:
             result = get_provider_profile("antigravity-oauth").fetch_models(timeout=2.5)
             run.assert_called_once_with(["fixture-agy", "models"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=2.5)
             return result
 
-    def test_fetch_models_exact_native_ids(self):
+    def test_fetch_models_groups_siblings_preserving_singletons(self):
         ids = self._LIVE_IDS + self._FUTURE_IDS
         table = "Fetching available models...\nID\tName\n" + "".join(f"{model}\tFixture display name\n" for model in ids + (ids[0],))
-        self.assertEqual(self._fetch_fixture(table), list(ids))
+        self.assertEqual(self._fetch_fixture(table), [
+            "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5",
+            "gpt-oss-120b-medium", *self._FUTURE_IDS,
+        ])
         profile = get_provider_profile("antigravity-oauth")
         self.assertEqual(profile.fallback_models, ())
         self.assertEqual(profile.default_aux_model, "")
@@ -768,11 +773,63 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsNone(self._fetch_fixture(valid, returncode=1))
         self.assertEqual(self._fetch_fixture(""), [])
         for error in (subprocess.TimeoutExpired("agy", 2.5), OSError("unavailable")):
-            with patch("antigravity_plugin_entry.client.resolve_agy_command", return_value="fixture-agy"), patch.object(_pkg.subprocess, "run", side_effect=error):
+            with patch("antigravity_plugin_entry.client.resolve_agy_command", return_value="fixture-agy"), patch.object(subprocess, "run", side_effect=error):
                 self.assertIsNone(get_provider_profile("antigravity-oauth").fetch_models(timeout=2.5))
 
+    def test_live_family_routing(self):
+        profile = get_provider_profile("antigravity-oauth")
+        ids = ["gemini-helium-high", "gemini-pro-orchestrator-neon",
+               "gemini-helium-xhigh", "gemini-pro-orchestrator",
+               "gemini-helium-low", "gemini-helium-medium",
+               "claude-test-low", "claude-test-high"]
+        table = "".join(f"{mid}\tName\n" for mid in ids)
+        with patch.object(_pkg._agy_client, "resolve_agy_command", return_value="fixture-agy"), \
+                patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=table, returncode=0)) as run:
+            self.assertEqual(profile.fetch_models(), [
+                "gemini-helium", "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator", "claude-test",
+            ])
+            self.assertEqual(profile.supported_reasoning_efforts("gemini-helium"),
+                             ("low", "medium", "high", "xhigh"))
+            self.assertEqual(profile.supported_reasoning_efforts("claude-test"), ("low", "high"))
+            with profile.create_client() as client:
+                resolve = client._resolve_model_and_effort
+                for tier in ("low", "medium", "high", "xhigh"):
+                    self.assertEqual(resolve("gemini-helium", tier), ("gemini-helium-" + tier, None))
+                self.assertEqual(resolve("gemini-helium"), ("gemini-helium-high", None))
+                self.assertEqual(resolve("gemini-helium", "max"), ("gemini-helium-xhigh", None))
+                self.assertEqual(resolve("gemini-helium-low", "high"), ("gemini-helium-low", None))
+                self.assertEqual(resolve("claude-test", "medium"), ("claude-test-low", None))
+                for config, expected in [({"effort": "max"}, "high"), ({"enabled": False}, "low")]:
+                    _, kw = profile.build_api_kwargs_extras(model="claude-test", reasoning_config=config)
+                    self.assertEqual(resolve("claude-test", **kw), ("claude-test-" + expected, None))
+                run.assert_called_once()
+                run.return_value.stdout = "claude-test-high\tName\n"
+                self.assertEqual(profile.fetch_models(), ["claude-test-high"])
+                self.assertEqual(resolve("claude-test", "low"), ("claude-test-high", None))
+                run.return_value.stdout = ""
+                self.assertEqual(profile.fetch_models(), [])
+                self.assertEqual(resolve("claude-test"), ("claude-test", None))
+
+    def test_cold_catalog_and_native_base_collision(self):
+        from antigravity_plugin_entry import models
+        table = "x-low\tX\nx-high\tX\nx\tX\ny-high\tY\ny-max\tY\n"
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=table, returncode=0)) as run:
+            resolve = models.resolve_model_and_effort
+            self.assertEqual(resolve("y-low", "high", command="cold"), ("y-low", None))
+            run.assert_not_called()
+            self.assertEqual(resolve("y", "minimal", command="cold"), ("y-high", None))
+            self.assertEqual(resolve("y", "max", command="cold"), ("y-max", None))
+            self.assertEqual(resolve("x", "low", command="cold"), ("x", None))
+            self.assertEqual(models.discover("cold").options, ("x-low", "x-high", "x", "y"))
+            run.assert_called_once()
+
     def test_native_model_worker_and_oneshot_argv(self):
-        for model in self._LIVE_IDS + self._FUTURE_IDS:
+        from models import Catalog
+        catalog = Catalog(["gemini-helium-low", "gemini-helium-high", *self._LIVE_IDS])
+        self.enterContext(patch("models.discover", return_value=catalog))
+        for model in self._LIVE_IDS + self._FUTURE_IDS + ("gemini-helium", "claude-opus-5-5"):
+            native = catalog.variants.get(model, {}).get("low", model)
             for oneshot in (False, True):
                 with self.subTest(model=model, oneshot=oneshot), tempfile.TemporaryDirectory() as tmp:
                     client = AntigravityClient(cwd=tmp)
@@ -783,7 +840,7 @@ class AntigravityPluginTests(unittest.TestCase):
                     try:
                         with patch("client.subprocess.Popen", return_value=proc) as popen, patch("client.AntigravityStream"), patch.object(client, "_sync_workspace_rules", return_value=False), patch.object(client, "_terminate_process"), _mock_inherited_config("max") as config:
                             client.chat.completions.create(model=model, reasoning_effort="low", messages=[{"role": "user", "content": "fixture"}], stream=True)
-                            expected = ["agy"] + ([] if oneshot else ["--input-format", "stream-json"]) + list(client._args) + ["--model", model]
+                            expected = ["agy"] + ([] if oneshot else ["--input-format", "stream-json"]) + list(client._args) + ["--model", native]
                             self.assertEqual(popen.call_args.args[0], expected)
                             client.close()
                             config.assert_not_called()

@@ -4,25 +4,27 @@ Model selection, context metadata and optional reasoning delivery. Start with th
 
 ## Live model IDs and reasoning
 
-The model picker uses only structurally valid ID/name rows from a successful
-`agy models` call. It preserves exact IDs, case, order, model families and native
-effort variants, deduplicating only identical IDs. Failed, timed-out or incomplete
-discovery returns no catalog; there is no hardcoded fallback list or recommended
-auxiliary model. A successful empty response remains distinct from failure.
-Discovery is bounded and noninteractive; use the [README sign-in commands](../README.md#install-and-sign-in) to authenticate.
+The picker groups IDs from `agy models` when two or more share a base and
+end in `-low`, `-medium`, `-high`, `-xhigh` or `-max`. The first occurrence sets
+the position. Singletons, distinct Orchestrators and IDs whose base is itself
+a native model stay separate. Matching preserves case and applies across vendors.
 
-Existing limitation: the auth handler's post-login command suggestion strips
-`-high`, `-medium` or `-low` from Gemini IDs ([`auth.py`](../auth.py#L99-L106)).
-That suggestion does not follow the exact-ID catalog contract. Copy the ID from
-`agy models`; this documentation change does not alter the auth handler.
+Hermes offers the tiers present for each family. For example, `gemini-helium`
+with high reasoning selects `--model gemini-helium-high`. Without an explicit
+effort Helium prefers high and other families prefer medium. Disabled reasoning
+and minimal select the lowest tier. Missing tiers map to the nearest available
+tier, preferring the lower one on ties. A saved family with one remaining tier
+uses that tier. Both worker and one-shot requests use the original ID from the
+table without an extra `--effort` flag.
 
-Selected IDs are passed verbatim to `--model` in both worker and one-shot calls.
-Native effort suffixes own their effort and do not expose a second reasoning
-control; contradictory direct or inherited effort settings cannot rewrite them.
-For a manually entered suffixless `gemini-*` ID, the separate CLI `--effort` flag
-accepts `low`, `medium`, `high`, `xhigh` and `max` without generating a model ID or
-downgrading `max`. Claude and GPT-OSS get no separate flag. Generation-pinned
-aliases and implicit plugin model/effort defaults are not used.
+Full variant IDs always pass through unchanged, even with conflicting reasoning
+settings or unavailable discovery. Manual suffixless Gemini IDs outside the
+mapping retain agy's separate `--effort` flag.
+
+Explicit discovery always refreshes the table. A new process can rebuild the
+mapping even when Hermes has cached the picker. Routing reuses the result in
+memory for five minutes (five seconds on failure). Failed or incomplete tables
+return no catalog. A valid empty response clears the mapping.
 
 ## Context metadata and serving limits
 

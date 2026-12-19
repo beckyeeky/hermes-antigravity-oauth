@@ -400,7 +400,7 @@ class AntigravityClient:
         model: str | None,
         reasoning_effort: str | None = None,
     ) -> tuple[str, str | None]:
-        return resolve_model_and_effort(model, reasoning_effort)
+        return resolve_model_and_effort(model, reasoning_effort, command=self._command)
 
     def _child_env(self, home: Path | None = None) -> dict[str, str]:
         return build_child_env(home if home is not None else self._isolated_home)

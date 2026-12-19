@@ -17,14 +17,18 @@ Needs Hermes Agent 0.21.0+, Node 18+ for npx, and the Antigravity CLI (`agy`) fr
 ```bash
 npx hermes-antigravity-oauth          # install the plugin and sign in
 agy models                           # list the exact IDs your plan allows
-hermes --provider antigravity-oauth -m '<exact-model-id>'
+hermes --provider antigravity-oauth -m '<family-or-exact-id>'
 ```
+
+In `hermes model`, variants such as `gemini-helium-low` and `gemini-helium-high`
+share one `gemini-helium` entry. Use the reasoning control to pick a tier.
+Saved full IDs still pin the exact variant. See [model routing](docs/internals.md#live-model-ids-and-reasoning).
 
 If Hermes says `Hermes isn't configured yet`, set the plugin as your default first:
 
 ```bash
 hermes config set model.provider antigravity-oauth
-hermes config set model.default '<exact-model-id>'
+hermes config set model.default '<family-or-exact-id>'
 ```
 
 ## Let your AI agent set it up
@@ -54,7 +58,6 @@ The private HOME isolates workspace/session state, **not credentials or OS acces
 - agy 1.4 and newer renamed its file tools, and the plugin does not bridge the new names yet ([#19](https://github.com/neerazz/hermes-antigravity-oauth/issues/19)).
 - `/usage` needs agy 1.1.11 or newer.
 - On Windows, a hung `/usage` call is cleaned up only with Hermes 0.21.4+ and `psutil` installed. Without them, an agy child process can keep running.
-- The auth handler's post-login suggestion can strip a Gemini effort suffix. Use the exact ID from `agy models` instead ([details](docs/internals.md#live-model-ids-and-reasoning)).
 
 ## Install and sign in
 

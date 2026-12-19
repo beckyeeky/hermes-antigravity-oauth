@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -104,7 +105,7 @@ class SnapshotImportTests(unittest.TestCase):
 
     def test_fetch_models_after_snapshot_removed(self):
         with patch.object(self.pkg._agy_client, "resolve_agy_command", return_value="agy"), \
-             patch.object(self.pkg.subprocess, "run") as run:
+             patch.object(subprocess, "run") as run:
             run.return_value.returncode = 0
             run.return_value.stdout = "gemini-x-high\tGemini X (High)\n"
             self.assertEqual(self.profile.fetch_models(), ["gemini-x-high"])
